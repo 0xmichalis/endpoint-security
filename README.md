@@ -85,16 +85,16 @@ Ship Fleet's rotating `/logs/status.log` and `/logs/result.log` and the collecto
 
 1. Generate the platform-specific fleetd package in Fleet under **Hosts → Add hosts**. Deliver it over an authenticated channel and verify its provenance. Install it with the native installer or [the confirmation wrapper](client/enroll-fleet.sh). Only the Fleet package requires elevation. Verify check-in in Fleet.
 2. Merge [agent options](config/agent-options.yml) into the existing configuration. Enable the appropriate [event publishers](https://fleetdm.com/guides/osquery-evented-tables-overview) and schedule queries for each platform. On Linux, pilot `process_events` and `socket_events` with a compatible publisher. On macOS, check EndpointSecurity permissions and Full Disk Access. Verify that a known process and network event actually appear.
-3. Install a supported Go toolchain (1.25 or newer) and Python 3. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin, a reviewed catalog and just the `INGEST_TOKEN` value through an authenticated channel. The [included catalog](config/catalog.json) is a synthetic test fixture.
+3. Install a supported Go toolchain (1.25 or newer) and Python 3. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin and just the `INGEST_TOKEN` value through an authenticated channel.
 
-Store the catalog and a private, single-line token file outside the checkout at `../endpoint-private/catalog.json` and `../endpoint-private/token`. Use a specific development directory such as `$HOME/code`. Read the collector origin without a trailing slash, path or credentials.
+Store the private, single-line token file outside the checkout at `../endpoint-private/token`. Use a specific development directory such as `$HOME/code`. Read the collector origin without a trailing slash, path or credentials.
 
 ```sh
 read -r collector_origin
 ```
 
 ```sh
-bash client/install.sh "$collector_origin" "$HOME/code" ../endpoint-private/catalog.json ../endpoint-private/token
+bash client/install.sh "$collector_origin" "$HOME/code" config/catalog.json ../endpoint-private/token
 ```
 
 The installer pins [Bumblebee v0.2.1](https://github.com/perplexityai/bumblebee/tree/v0.2.1), runs its self-test and uploads a first report before replacing the installed files. It retains the device ID on reinstall. Rerun it to refresh the catalog or token.
@@ -124,6 +124,24 @@ mv "$HOME/Library/LaunchAgents/local.endpoint-poc.plist" "$HOME/.local/share/end
 ```
 
 Confirm the job has stopped before removing PoC files. Uninstall fleetd separately using Fleet's official procedure.
+
+## Updating the exposure catalog
+
+The [offline snapshot](config/catalog.json) contains exact versions for npm, PyPI, Go, RubyGems, Packagist and editor extensions. It combines [Bumblebee's campaign catalogs](https://github.com/perplexityai/bumblebee/tree/d8c4986d6818dfd53b9a5c79842c6108ad15e745/threat_intel) under the [Apache 2.0 license](config/catalog.LICENSE). Each entry links to its source. The importer removes an extra `@` in the AntV export so package names match [the published advisory](https://osv.dev/vulnerability/MAL-2026-3973).
+
+Treat matches as leads for investigation. A version match alone cannot distinguish a reissued artifact from the original release. This snapshot covers selected campaigns. It is neither a live feed nor a general vulnerability database.
+
+Review upstream changes when a supply-chain alert arrives and before each release. Update the revision in [the importer](config/build_catalog.py), regenerate with Go and Python, and inspect the changed package names, versions and sources.
+
+```sh
+python3 config/build_catalog.py
+```
+
+```sh
+git diff -- config/catalog.json
+```
+
+CI rebuilds the snapshot and tests listed and unlisted versions using inert metadata. After review, redistribute the updated file by rerunning the endpoint installer. Scans never download a feed or install a listed package.
 
 ## Reading reports
 

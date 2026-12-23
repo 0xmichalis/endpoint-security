@@ -25,6 +25,12 @@ jobs:
 
       - run: go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
 
+      - name: Verify the offline exposure catalog against its pinned source
+        run: |
+          python3 config/build_catalog.py
+          git diff --exit-code --stat -- config/catalog.json
+          python3 tests/check_catalog.py
+
       - name: Test the non-root collector from a private checkout
         run: |
           chmod 600 collector/server.py
