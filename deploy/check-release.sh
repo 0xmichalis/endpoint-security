@@ -19,6 +19,7 @@ env -u COMPOSE_PROJECT_NAME docker compose --env-file /dev/null -f "$work/render
     config --format json > "$work/compose.json"
 fleet=$(jq -er '.services.fleet.image' "$work/compose.json")
 [[ $fleet =~ ^fleetdm/fleet:v[0-9.]+@sha256:[a-f0-9]{64}$ ]]
+# Compose 2 omits false create_host_path values. Both versions emit true when enabled.
 jq -e --arg image "$ENDPOINT_COLLECTOR_IMAGE" '
     .name == "endpoint-security-production" and
     (.services | keys == ["collector","fleet"]) and
@@ -32,8 +33,11 @@ jq -e --arg image "$ENDPOINT_COLLECTOR_IMAGE" '
         .read_only and .cap_drop == ["ALL"] and .security_opt == ["no-new-privileges:true"] and
         (.user | test("^[1-9][0-9]*:[1-9][0-9]*$")) and
         all(.ports[]; .host_ip == "127.0.0.1") and
-        all(.volumes[] | select(.type == "bind"); .read_only and .bind.create_host_path == false))
-' "$work/compose.json" > /dev/null
+        all(.volumes[] | select(.type == "bind"); .read_only and (.bind.create_host_path // false) == false))
+' "$work/compose.json" > /dev/null || {
+    echo "Rendered Compose configuration failed the isolation checks" >&2
+    exit 1
+}
 # A release must use the same two immutable artifacts on either platform.
 grep -Fq "image: $fleet" "$work/rendered/kubernetes.yaml"
 grep -Fq "image: $ENDPOINT_COLLECTOR_IMAGE" "$work/rendered/kubernetes.yaml"

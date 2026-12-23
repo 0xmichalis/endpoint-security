@@ -24,7 +24,10 @@ cleanup() {
 trap cleanup EXIT
 docker buildx build --load --platform linux/amd64 --metadata-file "$work/build.json" \
     --tag "$TEST_COLLECTOR_IMAGE" collector
-digest=$(jq -er '."containerimage.digest"' "$work/build.json")
+digest=$(jq -er '."containerimage.digest"' "$work/build.json") || {
+    echo "Buildx did not return an image digest" >&2
+    exit 1
+}
 export ENDPOINT_COLLECTOR_IMAGE="$TEST_COLLECTOR_IMAGE@$digest"
 if ENDPOINT_COLLECTOR_IMAGE="$TEST_COLLECTOR_IMAGE:latest" bash deploy/render.sh compose >/dev/null 2>&1; then
     echo "A mutable image tag was accepted" >&2
