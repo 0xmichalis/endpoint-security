@@ -1,6 +1,7 @@
 """Authenticated ingestion of deliberately minimized Bumblebee scan records."""
 import contextlib
 import datetime
+import hashlib
 import hmac
 import json
 import os
@@ -9,12 +10,14 @@ import signal
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 MAX_BYTES = 256 * 1024
 MAX_FINDINGS = 512
 MAX_TEXT = 256
-TOKEN = os.environ.get("INGEST_TOKEN", "")
+VERIFIERS = Path("/run/endpoint-devices")
 DEVICE = re.compile(r"[0-9a-f]{32}")
+TOKEN = re.compile(r"ep1\.([0-9a-f]{32})\.([0-9a-f]{64})")
 FINDING_KEYS = ("ecosystem", "package_name", "version", "catalog_id", "severity", "confidence")
 SLOTS = threading.BoundedSemaphore(16)
 LOG_LOCK = threading.Lock()
@@ -27,11 +30,33 @@ def unique_fields(pairs):
     return fields
 
 
-def validate(payload):
+def authenticate(headers):
+    credentials = headers.get_all("Authorization", [])
+    if len(credentials) != 1 or not credentials[0].startswith("Bearer "):
+        return None
+    token = credentials[0][7:]
+    match = TOKEN.fullmatch(token)
+    if not match:
+        return None
+    # Resolve a single fixed-format filename on each request so rotation and
+    # revocation take effect as soon as the mounted directory is updated.
+    device, secret = match.groups()
+    try:
+        with (VERIFIERS / device).open("rb") as stream:
+            expected = stream.read(66)
+    except FileNotFoundError:
+        return None
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest().encode("ascii") + b"\n"
+    if not hmac.compare_digest(digest, expected):
+        return None
+    return device, secret
+
+
+def validate(payload, secret=None):
     if not isinstance(payload, dict) or set(payload) != {"device_id", "findings"}:
         raise ValueError("invalid envelope")
     device = payload["device_id"]
-    if not isinstance(device, str) or not DEVICE.fullmatch(device) or device == TOKEN:
+    if not isinstance(device, str) or not DEVICE.fullmatch(device):
         raise ValueError("invalid device")
     findings = payload["findings"]
     if not isinstance(findings, list) or len(findings) > MAX_FINDINGS:
@@ -40,7 +65,8 @@ def validate(payload):
         if not isinstance(item, dict) or set(item) != set(FINDING_KEYS):
             raise ValueError("invalid fields")
         if any(not isinstance(value, str) or not 0 < len(value) <= MAX_TEXT
-               or not value.isprintable() or "://" in value or (TOKEN and TOKEN in value)
+               or not value.isprintable() or "://" in value or TOKEN.search(value)
+               or (secret and secret in value)
                for value in item.values()):
             raise ValueError("invalid finding")
     return payload
@@ -77,11 +103,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/v1/findings":
             return self.reply(404)
-        credentials = self.headers.get_all("Authorization", [])
-        if len(credentials) != 1 or not hmac.compare_digest(
-            credentials[0].encode(), ("Bearer " + TOKEN).encode()
-        ):
+        try:
+            identity = authenticate(self.headers)
+        except OSError:
+            return self.reply(503)
+        if identity is None:
             return self.reply(401)
+        device, secret = identity
         lengths = self.headers.get_all("Content-Length", [])
         if "Transfer-Encoding" in self.headers or len(lengths) > 1:
             return self.reply(400)
@@ -95,13 +123,16 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 return self.reply(400)
-            payload = validate(json.loads(body, object_pairs_hook=unique_fields))
+            payload = validate(json.loads(body, object_pairs_hook=unique_fields), secret)
         except (ValueError, UnicodeError, TimeoutError, RecursionError):
             return self.reply(400)
+        if payload["device_id"] != device:
+            return self.reply(403)
         event = {
             "event": "bumblebee_scan",
             "received_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            **payload,
+            "device_id": device,
+            "findings": payload["findings"],
         }
         line = json.dumps(event, separators=(",", ":"))
         with LOG_LOCK:
@@ -132,8 +163,8 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    if not 32 <= len(TOKEN) <= 256 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", TOKEN):
-        raise SystemExit("Invalid INGEST_TOKEN")
+    if not VERIFIERS.is_dir() or not os.access(VERIFIERS, os.R_OK | os.X_OK):
+        raise SystemExit("Device verifier directory unavailable")
     # As container PID 1, Python needs an explicit handler for Docker/Kubernetes stops.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with Server(("0.0.0.0", 8080), Handler) as server, contextlib.suppress(KeyboardInterrupt):

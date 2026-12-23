@@ -155,6 +155,8 @@ kind: Deployment
 metadata: {name: collector, namespace: endpoint-poc}
 spec:
   replicas: 1
+  # Never overlap a legacy collector that still accepts the shared credential.
+  strategy: {type: Recreate}
   selector: {matchLabels: {app: collector}}
   template:
     metadata: {labels: {app: collector}}
@@ -165,9 +167,8 @@ spec:
       - name: collector
         image: endpoint-poc-collector:local
         imagePullPolicy: IfNotPresent
-        env:
-        - name: INGEST_TOKEN
-          valueFrom: {secretKeyRef: {name: endpoint-poc, key: INGEST_TOKEN}}
+        volumeMounts:
+        - {name: verifiers, mountPath: /run/endpoint-devices, readOnly: true}
         ports: [{containerPort: 8080}]
         readinessProbe:
           httpGet: {path: /healthz, port: 8080}
@@ -175,3 +176,6 @@ spec:
           requests: {cpu: 50m, memory: 32Mi}
           limits: {cpu: 500m, memory: 128Mi}
         securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumes:
+      - name: verifiers
+        secret: {secretName: endpoint-device-verifiers, defaultMode: 0444}

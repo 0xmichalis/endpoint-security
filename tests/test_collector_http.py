@@ -1,31 +1,38 @@
 """Exercise the actual collector HTTP server without Docker."""
 import concurrent.futures
 import contextlib
+import hashlib
 import io
 import json
 import socket
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from collector import server as collector
 
-TOKEN = "fixture-not-a-production-credential" * 2
+DEVICE = "0" * 32
+TOKEN = f"ep1.{DEVICE}." + "a" * 64
 FINDING = {
     "ecosystem": "npm", "package_name": "synthetic", "version": "0.0.1",
     "catalog_id": "fixture", "severity": "critical", "confidence": "high",
 }
-ENVELOPE = {"device_id": "0" * 32, "findings": [FINDING]}
+ENVELOPE = {"device_id": DEVICE, "findings": [FINDING]}
 
 
 class CollectorHTTP(unittest.TestCase):
     def setUp(self):
-        token = patch.object(collector, "TOKEN", TOKEN)
-        token.start()
-        self.addCleanup(token.stop)
+        store = tempfile.TemporaryDirectory()
+        self.addCleanup(store.cleanup)
+        registry = patch.object(collector, "VERIFIERS", Path(store.name))
+        registry.start()
+        self.addCleanup(registry.stop)
+        self.register(TOKEN)
         self.log = io.StringIO()
         redirect = contextlib.redirect_stdout(self.log)
         redirect.__enter__()
@@ -40,7 +47,11 @@ class CollectorHTTP(unittest.TestCase):
         self.server.shutdown()
         self.thread.join(timeout=3)
         self.assertFalse(self.thread.is_alive())
-        self.assertNotIn(TOKEN, self.log.getvalue())
+        self.assertFalse(TOKEN in self.log.getvalue())
+
+    def register(self, token):
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        (collector.VERIFIERS / token.split(".")[1]).write_text(digest + "\n")
 
     def post(self, payload, credential=TOKEN):
         headers = {"Content-Type": "application/json"}
@@ -88,19 +99,53 @@ class CollectorHTTP(unittest.TestCase):
         self.assertEqual(self.post(body[:-1] + b', "findings": []}'), 400)
         self.assertEqual(self.log.getvalue(), "")
 
+    def test_device_binding_rotation_and_revocation(self):
+        peer = "1" * 32
+        other = f"ep1.{peer}." + "b" * 64
+        self.register(other)
+        report = {**ENVELOPE, "device_id": peer}
+        self.assertEqual(self.post(report), 403)
+        self.assertEqual(self.post(ENVELOPE, other), 403)
+        with patch.dict("os.environ", {"INGEST_TOKEN": "c" * 64}):
+            for key in ("c" * 64, TOKEN.replace(DEVICE, peer), TOKEN.replace(DEVICE, "f" * 32),
+                        TOKEN + "a", TOKEN[:-1], TOKEN.replace(DEVICE, "../invalid")):
+                self.assertEqual(self.post(report, key), 401)
+        updated = f"ep1.{DEVICE}." + "d" * 64
+        self.register(updated)
+        self.assertEqual(self.post(ENVELOPE), 401)
+        self.assertEqual(self.post(ENVELOPE, updated), 204)
+        (collector.VERIFIERS / DEVICE).unlink()
+        self.assertEqual(self.post(ENVELOPE, updated), 401)
+        self.assertEqual(self.post(report, other), 204)
+        events = [json.loads(line) for line in self.log.getvalue().splitlines()]
+        self.assertEqual([event["device_id"] for event in events], [DEVICE, peer])
+
+    def test_malformed_or_unreadable_verifiers_fail_closed(self):
+        path = collector.VERIFIERS / DEVICE
+        valid = path.read_bytes()
+        for data in (b"", valid[:-2], valid + b"x", valid * 2, TOKEN.encode()):
+            path.write_bytes(data)
+            self.assertEqual(self.post(ENVELOPE), 401)
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(self.post(ENVELOPE), 503)
+        self.assertEqual(self.log.getvalue(), "")
+
     def test_length_and_field_limits(self):
         exact = json.dumps(ENVELOPE).encode().ljust(collector.MAX_BYTES)
         self.assertEqual(self.post(exact), 204)
         self.assertEqual(self.post(exact + b" "), 413)
         for size, expected in ((256, 204), (257, 400)):
-            finding = {**FINDING, "package_name": "a" * size}
+            finding = {**FINDING, "package_name": "z" * size}
             self.assertEqual(self.post({**ENVELOPE, "findings": [finding]}), expected)
         for size, expected in ((512, 204), (513, 400)):
             self.assertEqual(self.post({**ENVELOPE, "findings": [FINDING] * size}), expected)
         self.assertEqual(len(self.log.getvalue().splitlines()), 3)
 
     def test_sensitive_or_invalid_values_never_reach_logs(self):
-        for value in (TOKEN, "https://sentinel@example.invalid", "line\nbreak", "", 0, None):
+        peer = "ep1." + "1" * 32 + "." + "b" * 64
+        for value in (TOKEN, "prefix-" + peer, TOKEN.split(".")[-1],
+                      "https://sentinel@example.invalid", "line\nbreak", "", 0, None):
             finding = {**FINDING, "version": value}
             self.assertEqual(self.post({**ENVELOPE, "findings": [finding]}), 400)
         self.assertEqual(self.log.getvalue(), "")
@@ -115,8 +160,11 @@ class CollectorHTTP(unittest.TestCase):
 
     def test_concurrent_events_keep_one_json_line_per_request(self):
         devices = [f"{i:032x}" for i in range(16)]
+        tokens = [f"ep1.{device}.{i:064x}" for i, device in enumerate(devices)]
+        for token in tokens:
+            self.register(token)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            statuses = list(pool.map(self.post, ({**ENVELOPE, "device_id": d} for d in devices)))
+            statuses = list(pool.map(self.post, ({**ENVELOPE, "device_id": d} for d in devices), tokens))
         self.assertEqual(statuses, [204] * len(devices))
         events = [json.loads(line) for line in self.log.getvalue().splitlines()]
         self.assertCountEqual([event["device_id"] for event in events], devices)

@@ -58,8 +58,12 @@ services:
     build: collector
     networks: [ingest]
     stop_grace_period: 15s
-    environment:
-      INGEST_TOKEN: ${INGEST_TOKEN:?generate .env}
+    volumes:
+      - type: bind
+        source: ./.endpoint-devices/verifiers
+        target: /run/endpoint-devices
+        read_only: true
+        bind: {create_host_path: false}
     ports: ["127.0.0.1:8080:8080"]
     read_only: true
     cap_drop: [ALL]

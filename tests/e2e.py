@@ -105,36 +105,63 @@ def install_client(home, project):
 
 
 def check_scans(home):
-    token = os.environ["INGEST_TOKEN"]
+    private = Path(os.environ["TEST_VERIFIERS"]).parent
+
+    def provision(*args):
+        return subprocess.check_output(
+            ["python3", ROOT / "config/device.py", *args], cwd=private.parent, timeout=5, text=True,
+        ).strip()
+
+    def credential(device):
+        return (private / (device + ".token")).read_text().strip()
+
+    device = os.environ["TEST_DEVICE_ID"]
+    peer = provision("issue")
+    token = credential(device)
+    other = credential(peer)
+    route = COLLECTOR + "/v1/findings"
+    report = {"device_id": device, "findings": []}
     denied(COLLECTOR + "/healthz", None, None, 404)
-    denied(COLLECTOR + "/v1/findings", {}, None, 401)
-    denied(COLLECTOR + "/v1/findings", {"unexpected": "secret"}, token, 400)
+    denied(route, {}, None, 401)
+    denied(route, {"unexpected": "secret"}, token, 400)
+    denied(route, report, other, 403)
     project = home / "code"
-    lockfile(project, "poc-fixture-compromised", "0.0.1")
+    # Metadata only. No package is downloaded or run.
+    lockfile(project, "@antv/g2", "5.5.8")
     lockfile(home / ".nvm/versions", "baseline-fixture", "file:private-spec")
     catalog = json.loads((ROOT / "config/catalog.json").read_text())
     # One advisory can cover both a specific version and a whole package.
-    catalog["entries"].append({"id": catalog["entries"][0]["id"], "ecosystem": "npm",
+    advisory = next(e["id"] for e in catalog["entries"] if e["package"] == "@antv/g2")
+    catalog["entries"].append({"id": advisory, "ecosystem": "npm",
                                "package": "baseline-fixture", "versions": ["*"]})
     (home / "catalog.json").write_text(json.dumps(catalog))
     (home / "token").write_text(token)
     cmd, env = install_client(home, project)
-    device = json.loads((home / ".local/share/endpoint-poc/config.json").read_text())["device_id"]
+    assert json.loads((home / ".local/share/endpoint-poc/config.json").read_text())["device_id"] == device
     (project / "package-lock.json").write_text("{")
     incomplete = subprocess.run(cmd, check=False, timeout=660, env=env, capture_output=True)
     assert incomplete.returncode and b"incomplete scan" in incomplete.stderr
     assert token.encode() not in incomplete.stderr and str(home).encode() not in incomplete.stderr
     interrupted_upload(device, token)
+    provision("rotate", device)
+    updated = credential(device)
+    denied(route, report, token, 401)
+    assert request(route, report, updated) == 204
+    provision("revoke", device)
+    denied(route, report, updated, 401)
+    assert request(route, {"device_id": peer, "findings": []}, other) == 204
     logs = subprocess.check_output(
         ["docker", "compose", "logs", "--no-color", "--no-log-prefix", "collector"], text=True, timeout=15,
     )
-    assert str(home) not in logs and token not in logs and "private-spec" not in logs
-    event = json.loads(logs)
-    assert event["device_id"] == device and event["event"] == "bumblebee_scan"
+    assert not any(value in logs for value in (str(home), token, updated, other, "private-spec"))
+    events = [json.loads(line) for line in logs.splitlines()]
+    assert [event["device_id"] for event in events] == [device, device, peer]
+    event = events[0]
+    assert event["event"] == "bumblebee_scan"
     assert [(f["package_name"], f["version"], f["severity"]) for f in event["findings"]] == [
-        ("baseline-fixture", "*", "unknown"), ("poc-fixture-compromised", "0.0.1", "critical"),
+        ("baseline-fixture", "*", "unknown"), ("@antv/g2", "5.5.8", "critical"),
     ]
-    print("Both Bumblebee profiles, HTTPS routing, redaction and incomplete upload rejection passed")
+    print("Both Bumblebee profiles, real catalog, HTTPS, redaction and device isolation passed")
 
 
 if __name__ == "__main__":

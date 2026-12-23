@@ -2,6 +2,12 @@
 services:
   collector:
     ports: ["127.0.0.1::443"]
+    volumes:
+      - type: bind
+        source: ${TEST_VERIFIERS:?test registry required}
+        target: /run/endpoint-devices
+        read_only: true
+        bind: {create_host_path: false}
   caddy:
     image: caddy:2.11.9-alpine
     network_mode: service:collector

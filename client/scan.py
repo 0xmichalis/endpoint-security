@@ -16,8 +16,7 @@ from pathlib import Path
 
 MAX_BYTES = 256 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
-MAX_TOKEN = 256
-MAX_TOKEN_FILE = MAX_TOKEN + 2  # Allow a trailing CRLF.
+MAX_TOKEN_FILE = 101 + 2  # ep1.<device ID>.<256-bit secret> and an optional CRLF.
 MAX_FINDINGS = 512
 PROFILES = ("baseline", "project")
 KEYS = ("ecosystem", "package_name", "version", "catalog_id", "confidence")
@@ -32,6 +31,14 @@ def read_file(path, limit):
     if len(data) > limit:
         raise ValueError("file too large")
     return data
+
+
+def read_token(path):
+    raw = read_file(path, MAX_TOKEN_FILE)
+    match = re.fullmatch(rb"(ep1\.([0-9a-f]{32})\.[0-9a-f]{64})(?:\r?\n)?", raw)
+    if not match:
+        raise SystemExit("Invalid device token")
+    return match[2].decode("ascii"), match[1].decode("ascii")
 
 
 def check_root(path):
@@ -172,9 +179,9 @@ def main():
         fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
         config = json.loads(read_file(args.config, MAX_BYTES))
         check_endpoint(config["endpoint"])
-        token = read_file(config["token_file"], MAX_TOKEN_FILE).decode("ascii").rstrip("\r\n")
-        if not 32 <= len(token) <= MAX_TOKEN or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
-            raise SystemExit("Invalid token")
+        device, token = read_token(config["token_file"])
+        if device != config["device_id"]:
+            raise SystemExit("Token belongs to another device")
         run_scans(config, token)
 
 

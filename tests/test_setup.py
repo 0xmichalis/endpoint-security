@@ -1,3 +1,5 @@
+import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -5,6 +7,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from config import device
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,7 +34,7 @@ class InitEnv(unittest.TestCase):
         original = self.env.read_bytes()
         keys = dict(line.split(b"=", 1) for line in original.splitlines())
         self.assertEqual(set(keys), {
-            b"MYSQL_ROOT_PASSWORD", b"MYSQL_PASSWORD", b"FLEET_SERVER_PRIVATE_KEY", b"INGEST_TOKEN",
+            b"MYSQL_ROOT_PASSWORD", b"MYSQL_PASSWORD", b"FLEET_SERVER_PRIVATE_KEY",
         })
         self.assertTrue(all(len(value) >= 32 for value in keys.values()))
         self.assertNotEqual(self.initialize().returncode, 0)
@@ -43,6 +48,90 @@ class InitEnv(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list(self.root.iterdir()), [generator])
         self.assertNotIn(b"sentinel", result.stdout + result.stderr)
+
+
+class DeviceRegistry(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.private = self.root / ".endpoint-devices"
+        self.registry = self.private / "verifiers"
+
+    def command(self, *args, success=True):
+        result = subprocess.run(
+            ["python3", ROOT / "config/device.py", *args], cwd=self.root, timeout=5,
+            capture_output=True, text=True, umask=0o077, check=False,
+        )
+        self.assertTrue("ep1." not in result.stdout + result.stderr)
+        self.assertEqual(result.returncode == 0, success)
+        if success:
+            self.assertRegex(result.stdout, r"^[0-9a-f]{32}\n$")
+            return result.stdout.strip()
+        self.assertEqual(result.stdout, "")
+
+    def test_issue_rotate_revoke_and_preserve_migrated_identity(self):
+        new = self.command("issue")
+        known = "9" * 32
+        self.assertEqual(self.command("issue", "--device-id", known), known)
+        peer = (self.registry / new).read_bytes()
+        token = self.private / (known + ".token")
+        verifier = self.registry / known
+        self.assertEqual(stat.S_IMODE(self.private.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.registry.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(verifier.stat().st_mode), 0o444)
+        original = token.read_bytes().strip()
+        self.assertTrue(verifier.read_text() == hashlib.sha256(original).hexdigest() + "\n")
+        self.assertEqual(set(self.registry.iterdir()), {verifier, self.registry / new})
+        self.command("issue", "--device-id", known, success=False)
+        self.assertTrue(token.read_bytes().strip() == original)
+        token.unlink()  # The operator has delivered the credential.
+        self.command("rotate", known)
+        self.assertTrue(token.read_bytes().strip() != original)
+        self.command("revoke", known)
+        self.assertFalse(verifier.exists() or token.exists())
+        self.assertTrue((self.registry / new).read_bytes() == peer)
+        self.command("rotate", known, success=False)
+        self.command("revoke", known, success=False)
+
+    def test_reject_bad_id_and_concurrent_writers(self):
+        for value in ("../device", "F" * 32, "1" * 31, "1" * 33, ""):
+            self.command("issue", "--device-id", value, success=False)
+        self.assertFalse(self.private.exists())
+        known = self.command("issue")
+        with (self.private / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.command("revoke", known, success=False)
+        self.assertTrue((self.registry / known).exists())
+        self.private.chmod(0o755)
+        self.command("issue", success=False)
+
+    def test_capacity_blocks_enrollment_but_allows_rotation_and_revocation(self):
+        with patch.multiple(device, PRIVATE=self.private, VERIFIERS=self.registry, MAX_DEVICES=1):
+            device.provision("issue", "a" * 32)
+            with self.assertRaisesRegex(SystemExit, "full"):
+                device.provision("issue", "b" * 32)
+            device.provision("rotate", "a" * 32)
+            device.provision("revoke", "a" * 32)
+            device.provision("issue", "b" * 32)
+
+    def test_failed_publication_preserves_both_files(self):
+        known = self.command("issue")
+        delivery = self.private / (known + ".token")
+        verifier = self.registry / known
+        before = (delivery.read_bytes(), verifier.read_bytes())
+        replace = Path.replace
+
+        def fail_publish(path, target):
+            if target == verifier:
+                raise OSError("read-only verifier mount")
+            return replace(path, target)
+
+        with patch.multiple(device, PRIVATE=self.private, VERIFIERS=self.registry), \
+                patch.object(Path, "replace", fail_publish), self.assertRaises(OSError):
+            device.provision("rotate", known)
+        self.assertTrue(before == (delivery.read_bytes(), verifier.read_bytes()))
 
 
 class Installer(unittest.TestCase):
@@ -73,7 +162,7 @@ class Installer(unittest.TestCase):
                 check=False, capture_output=True, timeout=10,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"Invalid token", result.stderr)
+            self.assertIn(b"Invalid device token", result.stderr)
             self.assertNotIn(b"sentinel", result.stdout + result.stderr)
             self.assertFalse((base / "scan.py").exists())
             self.assertEqual((base / "token").read_text(), "previous")

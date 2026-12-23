@@ -125,22 +125,25 @@ class ScanDelivery(unittest.TestCase):
     def test_config_credential_bounds_and_lock(self):
         token = self.base / "token"
         path = self.base / "config.json"
-        path.write_text(json.dumps({"endpoint": "https://localhost:443", "token_file": str(token)}))
+        path.write_text(json.dumps({"endpoint": "https://localhost:443", "token_file": str(token),
+                                    "device_id": DEVICE}))
+        valid = f"ep1.{DEVICE}.".encode() + b"c" * 64
         with patch("sys.argv", ["scan.py", "--config", str(path)]), patch.object(scan, "run_scans") as run:
-            for value in (b"x" * 31, b"x" * 257, b"x" * 259, b"x" * 32 + b"\nextra"):
+            for value in (b"f" * 64, valid[:-1], valid + b"a", valid + b"\n\n", valid + b"\r\nx",
+                          valid.replace(b"1" * 32, b"0" * 32), valid.replace(b"c", b"z")):
                 token.write_bytes(value)
                 with self.assertRaises((ValueError, SystemExit)):
                     scan.main()
             run.assert_not_called()
-            for size in (32, 256):
-                token.write_bytes(b"x" * size + b"\r\n")
+            for ending in (b"", b"\n", b"\r\n"):
+                token.write_bytes(valid + ending)
                 scan.main()
-                self.assertEqual(len(run.call_args.args[1]), size)
+                self.assertTrue(run.call_args.args[1].encode() == valid)
             with (self.base / "scan.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 with self.assertRaises(BlockingIOError):
                     scan.main()
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 3)
 
     def test_no_partial_profile_sets(self):
         for profiles in ([], ["project"], ["baseline", "baseline"], ["deep"]):

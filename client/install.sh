@@ -33,7 +33,8 @@ import scan
 
 root = Path(project).resolve(strict=True)
 (stage / "catalog.json").write_bytes(scan.read_file(catalog, scan.MAX_OUTPUT))
-(stage / "token").write_bytes(scan.read_file(token, scan.MAX_TOKEN_FILE))
+device, credential = scan.read_token(token)
+(stage / "token").write_text(credential + "\n", encoding="ascii")
 
 def configure(directory):
     settings = {"endpoint": endpoint, "root": str(root), "device_id": device,
@@ -48,7 +49,10 @@ with (base / "scan.lock").open("a") as lock:
     except BlockingIOError:
         raise SystemExit("Scan already running") from None
     config = base / "config.json"
-    device = json.loads(scan.read_file(config, scan.MAX_BYTES))["device_id"] if config.exists() else uuid.uuid4().hex
+    if config.exists():
+        existing = json.loads(scan.read_file(config, scan.MAX_BYTES))["device_id"]
+        if uuid.UUID(existing).hex != device:
+            raise SystemExit("Token belongs to another device")
     configure(stage)
     result = subprocess.run([sys.executable, "-I", stage / "scan.py", "--config", stage / "config.json"],
                             timeout=1320)

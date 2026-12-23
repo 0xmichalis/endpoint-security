@@ -11,7 +11,43 @@ Deploy Fleet and the findings collector together for a pilot. Keep them as separ
 
 Bumblebee runs on the endpoint. Putting the scanner in the server container would scan the server's files. [Fleet scripts run as root by default](https://fleetdm.com/guides/scripts). Keep the [per-user scan](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/deployment-macos.md) under the developer's account so it uses the intended home directory. Fleet and scanner identities are independent.
 
-Run the commands below from the repository root. Choose **one** server setup. Each fresh deployment needs its own private `.env`. Keep it for subsequent starts and never send it to developers.
+Run the commands below from the repository root. Choose **one** server setup. Each fresh deployment needs its own private `.env` and device directory. Keep both for subsequent starts and never send them to developers.
+
+## Issue a pilot credential
+
+On the server, use Python 3 on Linux or macOS. Run this once per device. Issue the first credential before starting the collector.
+
+```sh
+python3 config/device.py issue
+```
+
+The command prints only the device ID. Record its owner and deliver just the corresponding `.token` file from `.endpoint-devices/` over an authenticated, encrypted channel. Remove the delivery copy after installation. Keep one authoritative directory per deployment. The collector reads only SHA-256 verifiers of randomly generated 256-bit credentials. A credential authorizes only its assigned ID. The pilot supports up to 4,096 devices per registry.
+
+### Migrating an existing pilot
+
+Verify each existing device ID on the endpoint. Historical logs were writable with a shared token, so they cannot prove who owns an ID.
+
+```sh
+python3 -I -c 'import json, pathlib; print(json.loads((pathlib.Path.home() / ".local/share/endpoint-poc/config.json").read_text())["device_id"])'
+```
+
+On the operator machine, enter that ID and issue the replacement.
+
+```sh
+read -r device_id
+```
+
+```sh
+python3 config/device.py issue --device-id "$device_id"
+```
+
+Preserve the existing Fleet and MySQL secrets and volumes. Remove only the obsolete `INGEST_TOKEN` line from `.env`. On Compose, rebuild and start the services below. On Kubernetes, rebuild and load the collector, publish the verifier Secret and reapply the stack. Skip cluster, namespace and Fleet secret creation. Once the new collector is ready, remove the obsolete key from the existing Secret.
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc patch secret endpoint-poc --type=json -p '[{"op":"remove","path":"/data/INGEST_TOKEN"}]'
+```
+
+Reinstall each developer job with its new token. The collector rejects legacy tokens immediately after the switch. Treat missed reports during migration as unknown.
 
 ## Server with Docker Compose
 
@@ -55,6 +91,12 @@ bash config/init-env.sh
 kubectl --context kind-endpoint-poc -n endpoint-poc create secret generic endpoint-poc --from-env-file=.env
 ```
 
+Publish only the verifier directory. Keep the delivery files on the operator side.
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc create secret generic endpoint-device-verifiers --from-file=.endpoint-devices/verifiers --dry-run=client -o yaml | kubectl --context kind-endpoint-poc -n endpoint-poc apply --server-side -f -
+```
+
 ```sh
 kubectl --context kind-endpoint-poc apply -f k8s/stack.yaml
 ```
@@ -75,6 +117,42 @@ Open [Fleet setup](http://127.0.0.1:1337) locally and create the administrator a
 
 Use a dedicated namespace and a [network plugin that enforces NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/). Only Fleet pods in that namespace should reach the stores. The collector needs no outbound connections. Verify enforcement before connecting real endpoints.
 
+## Rotate or revoke a pilot credential
+
+Enter the recorded device ID. Rotate on suspected disclosure, or revoke on offboarding.
+
+```sh
+read -r device_id
+```
+
+To rotate, generate a fresh delivery file with the same ID and rerun the installer with it after updating the collector.
+
+```sh
+python3 config/device.py rotate "$device_id"
+```
+
+To revoke access, remove the verifier.
+
+```sh
+python3 config/device.py revoke "$device_id"
+```
+
+Compose reads the bind-mounted directory on every request. On Kubernetes, republish the **entire** registry after each change. [Secret projections can lag](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod), so restart the collector and wait for readiness before treating revocation as complete.
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc create secret generic endpoint-device-verifiers --from-file=.endpoint-devices/verifiers --dry-run=client -o yaml | kubectl --context kind-endpoint-poc -n endpoint-poc apply --server-side -f -
+```
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc rollout restart deployment/collector
+```
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc rollout status deployment/collector --timeout=5m
+```
+
+A revoked credential gets HTTP 401. A valid token claiming another device gets 403. A successful upload gets 204. A copied token can still impersonate its own device until revoked.
+
 ## Remote access and logs
 
 Keep Fleet administration private and restrict it to authorized operators. The [Caddy example](config/Caddyfile.example) and [ingress example](k8s/ingress.example.yaml) route the **entire Fleet site**, including setup and administration. Apply your VPN or access controls first. Configure your own DNS names, ingress controller and trusted TLS certificates. Publish only `/v1/findings` on the scanner origin. Keep backend HTTP listeners private.
@@ -85,7 +163,7 @@ Ship Fleet's rotating `/logs/status.log` and `/logs/result.log` and the collecto
 
 1. Generate the platform-specific fleetd package in Fleet under **Hosts → Add hosts**. Deliver it over an authenticated channel and verify its provenance. Install it with the native installer or [the confirmation wrapper](client/enroll-fleet.sh). Only the Fleet package requires elevation. Verify check-in in Fleet.
 2. Merge [agent options](config/agent-options.yml) into the existing configuration. Enable the appropriate [event publishers](https://fleetdm.com/guides/osquery-evented-tables-overview) and schedule queries for each platform. On Linux, pilot `process_events` and `socket_events` with a compatible publisher. On macOS, check EndpointSecurity permissions and Full Disk Access. Verify that a known process and network event actually appear.
-3. Install a supported Go toolchain (1.25 or newer) and Python 3. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin and just the `INGEST_TOKEN` value through an authenticated channel.
+3. Install a supported Go toolchain (1.25 or newer) and Python 3. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin and this device's private token file through an authenticated channel.
 
 Store the private, single-line token file outside the checkout at `../endpoint-private/token`. Use a specific development directory such as `$HOME/code`. Read the collector origin without a trailing slash, path or credentials.
 
@@ -147,7 +225,7 @@ CI rebuilds the snapshot and tests listed and unlisted versions using inert meta
 
 - A report combines two [complete snapshots](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/state-model.md). Missing or replaced project directories, scanner warnings or errors, mismatched summaries and interrupted uploads cannot establish a clean result. Alert on stale reports. Even a complete scan covers only supported metadata and the operator's catalog.
 - Use one nonempty JSON catalog up to 4 MiB. Each profile gets ten minutes and 4 MiB of output. A report contains at most 512 findings and 256 KiB. Only an opaque device ID and six finding fields are sent. Unspecified severity becomes `unknown`. Wildcard matches use `*` for the version to keep raw local paths and private URLs out of reports.
-- The collector appends events. It has no durable state or deduplication. A shared bearer token lets any holder impersonate a device. Before production, require revocable per-device identity, rate limits, replay protection, durable logs, authenticated TLS data stores and restricted Fleet privileges. Neither tool proves absence of malware or provides EDR containment.
+- The pilot collector appends events to stdout. It has no durable state or deduplication. Protect the verifier directory against writes. Neither tool proves absence of malware or provides EDR containment.
 
 ## Tests
 
