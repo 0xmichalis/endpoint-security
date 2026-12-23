@@ -46,6 +46,13 @@ class ScanRecords(unittest.TestCase):
             self.assertEqual(findings[0]["severity"], "unknown")
             collector.validate({"device_id": DEVICE, "findings": findings})
 
+    def test_exact_and_wildcard_matches_can_share_an_advisory(self):
+        exact = {**FINDING, "evidence": "exact name+version match (version=0.0.1)"}
+        wildcard = {**FINDING, "package_name": "other", "evidence": "any version"}
+        raw = records(exact, wildcard, summary(2))
+        findings = scan.parse_findings(raw, "project", {"fixture-id"})
+        self.assertEqual([item["version"] for item in findings], ["0.0.1", "*"])
+
     def test_only_complete_matching_summary(self):
         self.assertEqual(scan.parse_findings(records(summary()), "project", set()), [])
         for raw in (
@@ -107,8 +114,7 @@ class ScanDelivery(unittest.TestCase):
             self.assertEqual(snapshot.read_bytes(), original)
             catalog.write_bytes(b"")
             stdout.write(records(summary(profile=profile)))
-            level = "info" if profile == "baseline" else "warn"
-            stderr.write(records({"level": level, "path": "sentinel"}))
+            stderr.write(records({"level": "debug", "path": "sentinel"}))
 
         with patch.object(scan.subprocess, "run", side_effect=scanner), self.assertRaises(SystemExit) as error:
             scan.run_scans(config, "fixture-token")

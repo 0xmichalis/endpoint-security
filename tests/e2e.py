@@ -1,9 +1,10 @@
 """Verify the Compose services with a synthetic osquery host and real scans."""
 import json
 import os
+import plistlib
+import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -76,6 +77,33 @@ def lockfile(directory, package, version):
     }))
 
 
+def install_client(home, project):
+    # Keep the host's real schedulers off PATH. Use the pinned binary built in CI.
+    tools = home / "bin"
+    tools.mkdir()
+    for name in ("bash", "chmod", "cp", "dirname", "id", "mkdir", "mktemp", "python3", "rm"):
+        (tools / name).symlink_to(shutil.which(name))
+    for name, body in {
+        "uname": "echo Darwin",
+        "launchctl": 'echo "$1" >> "$HOME/launchctl.calls"',
+        "go": 'mkdir -p "$GOBIN"\ncp "$BUMBLEBEE" "$GOBIN/bumblebee"',
+    }.items():
+        command = tools / name
+        command.write_text("#!/bin/sh\n" + body + "\n")
+        command.chmod(0o700)
+    env = {"HOME": str(home), "PATH": str(tools), "SSL_CERT_FILE": os.environ["SSL_CERT_FILE"],
+           "BUMBLEBEE": os.environ["BUMBLEBEE"]}
+    subprocess.run(
+        ["bash", ROOT / "client/install.sh", COLLECTOR, project, home / "catalog.json", home / "token"],
+        check=True, timeout=660, env=env,
+    )
+    assert (home / "launchctl.calls").read_text().splitlines() == ["bootout", "bootstrap"]
+    job = plistlib.loads((home / "Library/LaunchAgents/local.endpoint-poc.plist").read_bytes())
+    schedule = job["StartCalendarInterval"]
+    assert schedule["Hour"] == 12 and 0 <= schedule["Minute"] < 60
+    return job["ProgramArguments"], env
+
+
 def check_scans(home):
     token = os.environ["INGEST_TOKEN"]
     denied(COLLECTOR + "/healthz", None, None, 404)
@@ -85,17 +113,13 @@ def check_scans(home):
     lockfile(project, "poc-fixture-compromised", "0.0.1")
     lockfile(home / ".nvm/versions", "baseline-fixture", "file:private-spec")
     catalog = json.loads((ROOT / "config/catalog.json").read_text())
-    catalog["entries"].append({"id": "baseline", "ecosystem": "npm",
+    # One advisory can cover both a specific version and a whole package.
+    catalog["entries"].append({"id": catalog["entries"][0]["id"], "ecosystem": "npm",
                                "package": "baseline-fixture", "versions": ["*"]})
     (home / "catalog.json").write_text(json.dumps(catalog))
     (home / "token").write_text(token)
-    device = uuid.uuid4().hex
-    config = {"endpoint": COLLECTOR, "scanner": os.environ["BUMBLEBEE"], "root": str(project),
-              "catalog": str(home / "catalog.json"), "token_file": str(home / "token"), "device_id": device}
-    (home / "config.json").write_text(json.dumps(config))
-    env = {"HOME": str(home), "PATH": os.environ["PATH"], "SSL_CERT_FILE": os.environ["SSL_CERT_FILE"]}
-    cmd = [sys.executable, ROOT / "client/scan.py", "--config", home / "config.json"]
-    subprocess.run(cmd, check=True, timeout=660, env=env)
+    cmd, env = install_client(home, project)
+    device = json.loads((home / ".local/share/endpoint-poc/config.json").read_text())["device_id"]
     (project / "package-lock.json").write_text("{")
     incomplete = subprocess.run(cmd, check=False, timeout=660, env=env, capture_output=True)
     assert incomplete.returncode and b"incomplete scan" in incomplete.stderr

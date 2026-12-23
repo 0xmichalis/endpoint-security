@@ -88,9 +88,15 @@ UNIT
     mkdir -p "$HOME/Library/LaunchAgents"
     plist="$HOME/Library/LaunchAgents/local.endpoint-poc.plist"
     "$python" -I - "$plist" "$python" "$base" <<'PY'
-import plistlib, sys
+import plistlib, random, sys
+# Calendar jobs catch up on wake. Spread daily uploads across the noon hour.
+job = {
+    "Label": "local.endpoint-poc",
+    "ProgramArguments": [sys.argv[2], "-I", sys.argv[3]+"/scan.py", "--config", sys.argv[3]+"/config.json"],
+    "StartCalendarInterval": {"Hour": 12, "Minute": random.randrange(60)},
+}
 with open(sys.argv[1], "wb") as stream:
-    plistlib.dump({"Label":"local.endpoint-poc", "ProgramArguments":[sys.argv[2],"-I",sys.argv[3]+"/scan.py","--config",sys.argv[3]+"/config.json"], "StartInterval":86400}, stream)
+    plistlib.dump(job, stream)
 PY
     launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "$plist"

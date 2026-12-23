@@ -97,7 +97,9 @@ read -r collector_origin
 bash client/install.sh "$collector_origin" "$HOME/code" ../endpoint-private/catalog.json ../endpoint-private/token
 ```
 
-The installer pins [Bumblebee v0.2.1](https://github.com/perplexityai/bumblebee/tree/v0.2.1), runs its self-test and uploads a first report before replacing the installed files. It schedules daily scans and retains the device ID on reinstall. Rerun it to refresh the catalog or token. The baseline includes user and shared system package directories. The project scan uses the chosen tree. Neither runs package-manager commands or remediates the host.
+The installer pins [Bumblebee v0.2.1](https://github.com/perplexityai/bumblebee/tree/v0.2.1), runs its self-test and uploads a first report before replacing the installed files. It retains the device ID on reinstall. Rerun it to refresh the catalog or token.
+
+Linux uses a persistent daily user timer. The macOS [calendar job](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/ScheduledJobs.html) runs during the noon hour and catches up on wake while logged in. The baseline includes accessible user and shared system package directories. Choose a readable project tree outside [Bumblebee's default exclusions](https://github.com/perplexityai/bumblebee/blob/v0.2.1/internal/walk/walk.go). A permission denial in that tree withholds the report. Neither profile runs package-manager commands or remediates the host.
 
 To run on demand as the developer, use
 
@@ -111,10 +113,14 @@ To stop scheduling on Linux, run
 systemctl --user disable --now endpoint-poc.timer
 ```
 
-To stop scheduling on macOS, run
+On macOS, unload the job and move the plist out of LaunchAgents so it stays unloaded at the next login.
 
 ```sh
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.endpoint-poc.plist"
+```
+
+```sh
+mv "$HOME/Library/LaunchAgents/local.endpoint-poc.plist" "$HOME/.local/share/endpoint-poc/local.endpoint-poc.plist.disabled"
 ```
 
 Confirm the job has stopped before removing PoC files. Uninstall fleetd separately using Fleet's official procedure.
@@ -139,4 +145,4 @@ GOBIN="$HOME/go/bin" go install github.com/perplexityai/bumblebee/cmd/bumblebee@
 PATH="$HOME/go/bin:$PATH" bash tests/e2e.sh
 ```
 
-Leave loopback ports 1337 and 8080 free. The test creates a separate Compose project and temporary credentials. It verifies Fleet setup, synthetic osquery enrollment and config retrieval, both real Bumblebee profiles, TLS through Caddy, rejected uploads and redaction. Native fleetd installation and OS event capture require a pilot host.
+Leave loopback ports 1337 and 8080 free. The test creates a separate Compose project and temporary credentials. It verifies Fleet setup, synthetic osquery enrollment and config retrieval, both real Bumblebee profiles, TLS through Caddy, rejected uploads and redaction. It runs the installer with the prebuilt Bumblebee binary and a simulated macOS scheduler. Native scheduling, fleetd installation and OS event capture require a pilot host.

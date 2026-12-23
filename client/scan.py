@@ -76,8 +76,10 @@ def parse_findings(raw, profile, wildcard_ids):
             raise ValueError("too many findings")
         finding = {key: record[key] for key in KEYS}
         finding["severity"] = record.get("severity", "unknown")
-        # A wildcard can match a local file spec, a private URL or no version.
-        if finding["catalog_id"] in wildcard_ids:
+        # v0.2.1 distinguishes exact and wildcard matches under a shared ID
+        # only in evidence. If that wording changes, keep the version private.
+        exact = f"exact name+version match (version={finding['version']})"
+        if finding["catalog_id"] in wildcard_ids and record.get("evidence") != exact:
             finding["version"] = "*"
         findings.append(finding)
     if (not summary or summary.get("status") != "complete" or summary.get("timed_out") is not False
@@ -98,10 +100,12 @@ def scan_profile(config, profile, wildcard_ids):
 
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
         subprocess.run(cmd, stdout=output, stderr=diagnostics, check=True, timeout=630, preexec_fn=limit)
-        # v0.2.1 can report status=complete even after a lockfile parse error.
+        # v0.2.1 can report status=complete after parse errors or access denials.
+        # OS-protected locations are expected only in the default baseline.
         diagnostics.seek(0)
         for line in diagnostics:
-            if json.loads(line)["level"] not in ("debug", "info"):
+            level = json.loads(line)["level"]
+            if level != "info" and not (level == "debug" and profile == "baseline"):
                 raise SystemExit(f"Bumblebee skipped metadata in {profile}. Withholding incomplete scan.")
         output.seek(0)
         return parse_findings(output.read(MAX_OUTPUT + 1), profile, wildcard_ids)
