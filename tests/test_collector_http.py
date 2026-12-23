@@ -214,11 +214,14 @@ class CollectorHTTP(unittest.TestCase):
             self.assertEqual(journal.store(db, DEVICE, 70, 70, "{}"), 204)
             self.assertEqual(journal.store(db, DEVICE, 71, 11 + journal.RETENTION, "{}"), 204)
             with patch.object(journal, "write_line", side_effect=OSError), self.assertRaises(OSError):
-                journal.flush(db, 11 + journal.RETENTION)
+                journal.flush(db)
+            self.assertEqual(journal.purge(db, 11 + journal.RETENTION), 0)
             with patch.object(journal, "write_line") as write:
-                journal.flush(db, 11 + journal.RETENTION)
-                journal.flush(db, 11 + journal.RETENTION)
+                journal.flush(db)
+                journal.flush(db)
                 self.assertEqual(write.call_count, 3)
+            self.assertEqual(journal.purge(db, 10 + journal.RETENTION), 0)
+            self.assertEqual(journal.purge(db, 11 + journal.RETENTION), 1)
             with contextlib.closing(sqlite3.connect(db)) as conn:
                 self.assertEqual(conn.execute("SELECT sent FROM reports ORDER BY sent").fetchall(), [(70,), (71,)])
 
@@ -237,12 +240,44 @@ class CollectorHTTP(unittest.TestCase):
             self.assertEqual(error.exception.code, 503)
             error.exception.close()
         with patch.object(journal, "write_line"):
-            journal.flush(db, now + 1)
+            journal.flush(db)
         self.assertTrue(journal.ready(db, now + 1))
         with patch.object(journal, "MAX_BYTES", journal.HEADROOM):
             self.assertFalse(journal.ready(db, now))
         db.write_bytes(b"corrupt")
         self.assertFalse(journal.ready(db, now))
+
+    def test_readiness_rejects_read_only_restores(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp) / "reports.db"
+            journal.initialize(db)
+            for path, mode in ((db, 0o400), (db.parent, 0o500)):
+                original = path.stat().st_mode
+                try:
+                    path.chmod(mode)
+                    self.assertFalse(journal.ready(db, 100))
+                    with self.assertRaises(sqlite3.Error):
+                        journal.store(db, DEVICE, 100, 100, "{}")
+                finally:
+                    path.chmod(original)
+                self.assertTrue(journal.ready(db, 100))
+            self.assertEqual(journal.store(db, DEVICE, 100, 100, "{}"), 204)
+
+    def test_purge_batches_preserve_undelivered_events_when_logging_fails(self):
+        db = collector.VERIFIERS.parent / "reports.db"
+        journal.initialize(db)
+        for i in range(journal.BATCH + 1):
+            self.assertEqual(journal.store(db, f"{i:032x}", 1, 1, "{}"), 204)
+        with patch.object(journal, "write_line"):
+            self.assertTrue(journal.flush(db))
+            self.assertFalse(journal.flush(db))
+        self.assertEqual(journal.store(db, "f" * 32, 1, 1, "{}"), 204)
+        with patch.object(journal, "write_line", side_effect=OSError), self.assertRaises(OSError):
+            journal.flush(db)
+        self.assertEqual(journal.purge(db, journal.RETENTION + 2), journal.BATCH)
+        self.assertEqual(journal.purge(db, journal.RETENTION + 2), 1)
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT exported FROM reports").fetchall(), [(0,)])
 
     def test_slow_log_driver_does_not_block_or_drop_receipts(self):
         db = collector.VERIFIERS.parent / "reports.db"
@@ -258,12 +293,16 @@ class CollectorHTTP(unittest.TestCase):
         body = json.dumps({**ENVELOPE, "findings": [large] * 512}, ensure_ascii=False,
                           separators=(",", ":")).encode()
         self.assertLess(len(body), collector.MAX_BYTES)
+        self.assertEqual(journal.store(db, "f" * 32, 1, 1, "{}"), 204)
+        with patch.object(journal, "write_line"):
+            journal.flush(db)
         self.assertEqual(self.post(body), 204)
         with patch.object(journal, "write_line", blocked), concurrent.futures.ThreadPoolExecutor(1) as pool:
-            batch = pool.submit(journal.flush, db, int(time.time()))
+            batch = pool.submit(journal.flush, db)
             try:
                 self.assertTrue(entered.wait(2))
                 self.assertEqual(journal.store(db, "1" * 32, 10, 10, "{}"), 204)
+                self.assertEqual(journal.purge(db, int(time.time())), 1)
                 self.assertFalse(batch.done())
             finally:
                 release.set()

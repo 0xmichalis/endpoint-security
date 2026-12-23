@@ -244,10 +244,12 @@ if __name__ == "__main__":
     # As container PID 1, Python needs an explicit handler for Docker/Kubernetes stops.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     stop = threading.Event()
-    exporter = None
+    workers = []
     if Server.database:
-        exporter = threading.Thread(target=journal.export, args=(Server.database, stop), daemon=True)
-        exporter.start()
+        for task in (journal.export, journal.expire):
+            worker = threading.Thread(target=task, args=(Server.database, stop), daemon=True)
+            worker.start()
+            workers.append(worker)
     try:
         # Reachable only through the container network and the private service.
         with Server(("0.0.0.0", 8080), Handler) as server, contextlib.suppress(KeyboardInterrupt):  # noqa: S104
@@ -255,5 +257,5 @@ if __name__ == "__main__":
     finally:
         stop.set()
         journal.WAKE.set()
-        if exporter:
-            exporter.join(timeout=2)
+        for worker in workers:
+            worker.join(timeout=2)

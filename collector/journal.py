@@ -28,7 +28,8 @@ def initialize(path):
 def ready(path, now):
     try:
         disk = os.statvfs(path)
-        if disk.f_bavail * disk.f_frsize < HEADROOM:
+        if (disk.f_flag & os.ST_RDONLY or disk.f_bavail * disk.f_frsize < HEADROOM
+                or not os.access(path, os.W_OK) or not os.access(path.parent, os.W_OK | os.X_OK)):
             return False
         with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             pending = db.execute("SELECT MIN(received) FROM reports WHERE exported = 0").fetchone()[0]
@@ -84,27 +85,43 @@ def write_line(line):
         remaining = remaining[written:]
 
 
-def flush(path, now):
+def flush(path):
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         rows = db.execute("SELECT rowid, event FROM reports WHERE exported = 0 ORDER BY received LIMIT ?",
                           (BATCH,)).fetchall()
     # Do not hold the database or request workers open on a slow logging driver.
     # A crash before marking this batch can repeat events, keyed by device and time.
+    if not rows:
+        return False
     for _, line in rows:
         write_line(line)
     with transaction(path) as db:
         db.executemany("UPDATE reports SET exported = 1 WHERE rowid = ?", [(row[0],) for row in rows])
-        removed = db.execute("""DELETE FROM reports WHERE rowid IN
+    return len(rows) == BATCH
+
+
+def purge(path, now):
+    with transaction(path) as db:
+        return db.execute("""DELETE FROM reports WHERE rowid IN
             (SELECT rowid FROM reports WHERE exported = 1 AND received < ? ORDER BY received LIMIT ?)""",
-                             (now - RETENTION, BATCH)).rowcount
-    return len(rows) == BATCH or removed == BATCH
+                          (now - RETENTION, BATCH)).rowcount
+
+
+def expire(path, stop):
+    # A stalled log driver must not extend retention for already delivered events.
+    while not stop.is_set():
+        try:
+            removed = purge(path, int(time.time()))
+        except sqlite3.Error:
+            removed = 0
+        stop.wait(0.05 if removed == BATCH else 60)
 
 
 def export(path, stop):
     while not stop.is_set():
         WAKE.clear()
         try:
-            if flush(path, int(time.time())):
+            if flush(path):
                 continue
         except (OSError, sqlite3.Error):
             # Leave undelivered receipts pending and avoid a hot retry loop.
