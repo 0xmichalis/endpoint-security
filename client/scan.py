@@ -1,13 +1,16 @@
 """Run an unprivileged scan and report only reviewed catalog matches."""
 import argparse
 import fcntl
+import hashlib
 import http.client
 import json
 import os
 import re
 import resource
+import stat
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +37,17 @@ def read_file(path, limit):
 
 
 def read_token(path):
-    raw = read_file(path, MAX_TOKEN_FILE)
+    def private_file(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    try:
+        with open(path, "rb", opener=private_file) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise SystemExit("Invalid device token file permissions")
+            raw = stream.read(MAX_TOKEN_FILE + 1)
+    except OSError:
+        raise SystemExit("Device token file unavailable") from None
     match = re.fullmatch(rb"(ep1\.([0-9a-f]{32})\.[0-9a-f]{64})(?:\r?\n)?", raw)
     if not match:
         raise SystemExit("Invalid device token")
@@ -106,7 +119,8 @@ def scan_profile(config, profile, wildcard_ids):
         resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT, MAX_OUTPUT))
 
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
-        subprocess.run(cmd, stdout=output, stderr=diagnostics, check=True, timeout=630, preexec_fn=limit)
+        # All arguments are separate. The installed binary never invokes project tooling.
+        subprocess.run(cmd, stdout=output, stderr=diagnostics, check=True, timeout=630, preexec_fn=limit)  # noqa: S603
         # v0.2.1 can report status=complete after parse errors or access denials.
         # OS-protected locations are expected only in the default baseline.
         diagnostics.seek(0)
@@ -143,7 +157,9 @@ def run_scans(config, token):
                 raise ValueError("too many findings")
     if not os.path.samestat(root, check_root(config["root"])):
         raise ValueError("project directory changed during scan")
-    payload = json.dumps({"device_id": device, "findings": findings}, separators=(",", ":")).encode()
+    report = {"device_id": device, "findings": findings, "sent_at": int(time.time()),
+              "catalog_sha256": hashlib.sha256(catalog).hexdigest()}
+    payload = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode()
     if len(payload) > MAX_BYTES:
         raise ValueError("oversized report")
     send(config, token, payload)
@@ -154,8 +170,10 @@ def send(config, token, payload):
         def redirect_request(self, *args, **kwargs):
             return None
 
-    request = urllib.request.Request(config["endpoint"] + "/v1/findings", data=payload,
-                                     headers={"Content-Type": "application/json"})
+    # check_endpoint requires a bare HTTPS origin. Redirects cannot forward the credential.
+    request = urllib.request.Request(  # noqa: S310
+        config["endpoint"] + "/v1/findings", data=payload, headers={"Content-Type": "application/json"},
+    )
     request.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as result:

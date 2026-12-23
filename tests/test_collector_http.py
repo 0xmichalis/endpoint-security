@@ -4,16 +4,21 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import socket
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 
+from collector import journal
 from collector import server as collector
 
 DEVICE = "0" * 32
@@ -22,16 +27,18 @@ FINDING = {
     "ecosystem": "npm", "package_name": "synthetic", "version": "0.0.1",
     "catalog_id": "fixture", "severity": "critical", "confidence": "high",
 }
-ENVELOPE = {"device_id": DEVICE, "findings": [FINDING]}
+ENVELOPE = {"device_id": DEVICE, "findings": [FINDING],
+            "sent_at": int(time.time()), "catalog_sha256": "c" * 64}
 
 
 class CollectorHTTP(unittest.TestCase):
     def setUp(self):
         store = tempfile.TemporaryDirectory()
         self.addCleanup(store.cleanup)
-        registry = patch.object(collector, "VERIFIERS", Path(store.name))
+        registry = patch.object(collector, "VERIFIERS", Path(store.name) / "verifiers")
         registry.start()
         self.addCleanup(registry.stop)
+        collector.VERIFIERS.mkdir()
         self.register(TOKEN)
         self.log = io.StringIO()
         redirect = contextlib.redirect_stdout(self.log)
@@ -129,7 +136,142 @@ class CollectorHTTP(unittest.TestCase):
         path.unlink()
         path.mkdir()
         self.assertEqual(self.post(ENVELOPE), 503)
+        path.rmdir()
+        os.mkfifo(path)
+        self.assertEqual(self.post(ENVELOPE), 503)
         self.assertEqual(self.log.getvalue(), "")
+
+    def test_revocation_during_upload(self):
+        checked = threading.Event()
+        authenticate = collector.authenticate
+
+        def verify(headers):
+            result = authenticate(headers)
+            checked.set()
+            return result
+
+        body = json.dumps(ENVELOPE).encode()
+        with patch.object(collector, "authenticate", verify), socket.create_connection(
+                self.server.server_address, timeout=3) as sock:
+            sock.sendall(("POST /v1/findings HTTP/1.1\r\nHost: localhost\r\n"
+                          f"Authorization: Bearer {TOKEN}\r\nContent-Length: {len(body)}\r\n\r\n").encode())
+            self.assertTrue(checked.wait(2))
+            (collector.VERIFIERS / DEVICE).unlink()
+            sock.sendall(body)
+            with sock.makefile("rb") as response:
+                self.assertEqual(response.readline(256).split()[1], b"401")
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_bad_verifier_cannot_exhaust_file_descriptors(self):
+        path = collector.VERIFIERS / DEVICE
+        path.unlink()
+        path.mkdir()
+        headers = Message()
+        headers["Authorization"] = "Bearer " + TOKEN
+        fd = os.open(path, os.O_RDONLY)
+        with patch.object(collector.os, "open", return_value=fd), self.assertRaises(OSError):
+            collector.authenticate(headers)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_timestamp_and_catalog_constraints(self):
+        now = int(time.time())
+        with patch.object(collector.time, "time", return_value=now):
+            for gap in (-300, 300):
+                self.assertEqual(self.post({**ENVELOPE, "sent_at": now + gap}), 204)
+            for value in (now + 301, now - 301, True, 0, str(now)):
+                self.assertEqual(self.post({**ENVELOPE, "sent_at": value}), 400)
+            for digest in ("d" * 63, "d" * 65, "g" * 64, None, TOKEN.split(".")[-1]):
+                self.assertEqual(self.post({**ENVELOPE, "catalog_sha256": digest}), 400)
+
+    def test_durable_acceptance_and_replay_after_restart(self):
+        database = collector.VERIFIERS.parent / "reports.db"
+        journal.initialize(database)
+        self.server.database = database
+        self.assertEqual(self.post(ENVELOPE), 204)
+        journal.initialize(database)
+        with patch.object(collector.os, "write") as errors:
+            self.assertEqual(self.post(ENVELOPE), 409)
+            self.assertEqual(self.post({**ENVELOPE, "sent_at": ENVELOPE["sent_at"] + 1}), 429)
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                row, = db.execute("SELECT event, exported FROM reports").fetchall()
+                self.assertEqual(json.loads(row[0])["device_id"], DEVICE)
+                self.assertEqual(row[1], 0)
+            database.unlink()
+            self.assertEqual(self.post(ENVELOPE), 503)
+            self.assertFalse(database.exists())
+        self.assertFalse(TOKEN in str(errors.call_args_list))
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_concurrent_replays_retention_and_rate_boundary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp) / "reports.db"
+            journal.initialize(db)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                responses = list(pool.map(lambda _: journal.store(db, DEVICE, 10, 10, "{}"), range(8)))
+            self.assertCountEqual(responses, [204] + [409] * 7)
+            self.assertEqual(journal.store(db, DEVICE, 69, 69, "{}"), 429)
+            self.assertEqual(journal.store(db, DEVICE, 70, 70, "{}"), 204)
+            self.assertEqual(journal.store(db, DEVICE, 71, 11 + journal.RETENTION, "{}"), 204)
+            with patch.object(journal, "write_line", side_effect=OSError), self.assertRaises(OSError):
+                journal.flush(db, 11 + journal.RETENTION)
+            with patch.object(journal, "write_line") as write:
+                journal.flush(db, 11 + journal.RETENTION)
+                journal.flush(db, 11 + journal.RETENTION)
+                self.assertEqual(write.call_count, 3)
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                self.assertEqual(conn.execute("SELECT sent FROM reports ORDER BY sent").fetchall(), [(70,), (71,)])
+
+    def test_readiness_alerts_on_delayed_delivery_and_unavailable_storage(self):
+        db = collector.VERIFIERS.parent / "reports.db"
+        self.server.database = db
+        now = int(time.time())
+        self.assertFalse(journal.ready(db, now))
+        journal.initialize(db)
+        self.assertTrue(journal.ready(db, now))
+        self.assertEqual(journal.store(db, DEVICE, now, now - journal.MAX_EXPORT_DELAY, "{}"), 204)
+        self.assertTrue(journal.ready(db, now))
+        with patch.object(collector.time, "time", return_value=now + 1), patch.object(collector.os, "write"):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(self.origin + "/healthz", timeout=3)
+            self.assertEqual(error.exception.code, 503)
+            error.exception.close()
+        with patch.object(journal, "write_line"):
+            journal.flush(db, now + 1)
+        self.assertTrue(journal.ready(db, now + 1))
+        with patch.object(journal, "MAX_BYTES", journal.HEADROOM):
+            self.assertFalse(journal.ready(db, now))
+        db.write_bytes(b"corrupt")
+        self.assertFalse(journal.ready(db, now))
+
+    def test_slow_log_driver_does_not_block_or_drop_receipts(self):
+        db = collector.VERIFIERS.parent / "reports.db"
+        journal.initialize(db)
+        self.server.database = db
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(line):
+            entered.set()
+            release.wait(5)
+
+        large = {**FINDING, "package_name": "🐝" * 80}
+        body = json.dumps({**ENVELOPE, "findings": [large] * 512}, ensure_ascii=False,
+                          separators=(",", ":")).encode()
+        self.assertLess(len(body), collector.MAX_BYTES)
+        self.assertEqual(self.post(body), 204)
+        with patch.object(journal, "write_line", blocked), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            batch = pool.submit(journal.flush, db, int(time.time()))
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(journal.store(db, "1" * 32, 10, 10, "{}"), 204)
+                self.assertFalse(batch.done())
+            finally:
+                release.set()
+            batch.result(timeout=3)
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute("SELECT exported, length(cast(event as blob)) FROM reports ORDER BY rowid").fetchall()
+            self.assertEqual([x[0] for x in rows], [1, 0])
+            self.assertLessEqual(rows[0][1], collector.MAX_BYTES + 256)
 
     def test_length_and_field_limits(self):
         exact = json.dumps(ENVELOPE).encode().ljust(collector.MAX_BYTES)

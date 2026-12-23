@@ -9,7 +9,7 @@ services:
         read_only: true
         bind: {create_host_path: false}
   caddy:
-    image: caddy:2.11.9-alpine
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     network_mode: service:collector
     volumes: ["./config/Caddyfile.example:/etc/caddy/Caddyfile.example:ro"]
     command:

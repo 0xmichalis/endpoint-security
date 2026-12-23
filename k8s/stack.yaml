@@ -40,9 +40,19 @@ spec:
     metadata: {labels: {app: mysql}}
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
       containers:
       - name: mysql
-        image: mysql:8.4.13.1
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        resources:
+          requests: {cpu: 200m, memory: 512Mi}
+          limits: {cpu: "2", memory: 2Gi}
+        image: mysql:8.4.13.1@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
         env:
         - {name: MYSQL_DATABASE, value: fleet}
         - {name: MYSQL_USER, value: fleet}
@@ -51,9 +61,15 @@ spec:
         - name: MYSQL_ROOT_PASSWORD
           valueFrom: {secretKeyRef: {name: endpoint-poc, key: MYSQL_ROOT_PASSWORD}}
         ports: [{containerPort: 3306}]
-        volumeMounts: [{name: database, mountPath: /var/lib/mysql}]
+        volumeMounts:
+        - {name: database, mountPath: /var/lib/mysql}
+        - {name: socket, mountPath: /var/run/mysqld}
+        - {name: scratch, mountPath: /tmp}
         readinessProbe:
           exec: {command: [mysqladmin, ping, "-h", 127.0.0.1, "--silent"]}
+      volumes:
+      - {name: socket, emptyDir: {sizeLimit: 16Mi}}
+      - {name: scratch, emptyDir: {sizeLimit: 256Mi}}
   volumeClaimTemplates:
   - metadata: {name: database}
     spec:
@@ -78,9 +94,19 @@ spec:
     metadata: {labels: {app: redis}}
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
       containers:
       - name: redis
-        image: redis:7.4.12
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 500m, memory: 512Mi}
+        image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
         args: ["redis-server", "--appendonly", "yes"]
         volumeMounts: [{name: data, mountPath: /data}]
         readinessProbe:
@@ -110,10 +136,19 @@ spec:
     spec:
       automountServiceAccountToken: false
       nodeSelector: {kubernetes.io/arch: amd64}
-      securityContext: {fsGroup: 101}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
       containers:
       - name: fleet
-        image: fleetdm/fleet:v4.96.1
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        resources:
+          requests: {cpu: 250m, memory: 512Mi}
+          limits: {cpu: "2", memory: 2Gi}
+        image: fleetdm/fleet:v4.96.1@sha256:3769565f66511efee551c7f4122175fe04e5943546d658bb00e684d297de9314
         command: [sh, -c, "/usr/bin/fleet prepare db --no-prompt && exec /usr/bin/fleet serve"]
         env:
         - {name: FLEET_MYSQL_ADDRESS, value: "mysql:3306"}
@@ -138,10 +173,14 @@ spec:
           httpGet: {path: /healthz, port: 1337}
           failureThreshold: 40
           periodSeconds: 10
-        volumeMounts: [{name: vulndb, mountPath: /vulndb}, {name: logs, mountPath: /logs}]
+        volumeMounts:
+        - {name: vulndb, mountPath: /vulndb}
+        - {name: logs, mountPath: /logs}
+        - {name: scratch, mountPath: /tmp}
       volumes:
-      - {name: vulndb, emptyDir: {}}
-      - {name: logs, emptyDir: {}}
+      - {name: vulndb, emptyDir: {sizeLimit: 1Gi}}
+      - {name: logs, emptyDir: {sizeLimit: 1Gi}}
+      - {name: scratch, emptyDir: {sizeLimit: 128Mi}}
 ---
 apiVersion: v1
 kind: Service
@@ -162,10 +201,11 @@ spec:
     metadata: {labels: {app: collector}}
     spec:
       automountServiceAccountToken: false
-      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
       - name: collector
         image: endpoint-poc-collector:local
+        args: ["--pilot"]
         imagePullPolicy: IfNotPresent
         volumeMounts:
         - {name: verifiers, mountPath: /run/endpoint-devices, readOnly: true}
