@@ -4,32 +4,61 @@ set -euo pipefail
 umask 077
 [[ $(id -u) != 0 ]] || { echo "Run without sudo"; exit 1; }
 [[ $# = 4 ]] || { echo "Usage: $0 HTTPS_COLLECTOR PROJECT_ROOT CATALOG_JSON TOKEN_FILE"; exit 1; }
+platform=$(uname -s)
+case "$platform" in
+  Linux) command -v systemctl >/dev/null;;
+  Darwin) command -v launchctl >/dev/null;;
+  *) echo "Unsupported platform"; exit 1;;
+esac
+[[ -d "$2" && -f "$3" && -f "$4" ]] || { echo "Check project, catalog and token paths"; exit 1; }
 base="$HOME/.local/share/endpoint-poc"
 mkdir -p "$base/bin"
 chmod 700 "$base"
 here="$(cd "$(dirname "$0")" && pwd)"
 command -v go >/dev/null
-command -v python3 >/dev/null
-GOBIN="$base/bin" go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
-"$base/bin/bumblebee" selftest
-cp "$here/scan.py" "$base/scan.py"
-cp "$3" "$base/catalog.json"
-cp "$4" "$base/token"
-chmod 600 "$base/token"
-python3 - "$base" "$1" "$2" <<'PY'
-import json, pathlib, sys, uuid
-base = pathlib.Path(sys.argv[1])
-root = pathlib.Path(sys.argv[3]).resolve(strict=True)
-if not root.is_dir() or root in (pathlib.Path.home(), pathlib.Path("/")):
-    raise SystemExit("Use a specific development directory")
-config = base / "config.json"
-device = json.loads(config.read_text())["device_id"] if config.exists() else uuid.uuid4().hex
-config.write_text(json.dumps({"endpoint": sys.argv[2], "root": str(root), "catalog": str(base/"catalog.json"),
- "token_file": str(base/"token"), "device_id": device, "scanner":str(base/"bin/bumblebee")}))
-PY
 python="$(command -v python3)"
-"$python" "$base/scan.py" --config "$base/config.json"
-case "$(uname -s)" in
+stage=$(mktemp -d "$base/.install.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+GOBIN="$stage/bin" go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
+"$stage/bin/bumblebee" selftest
+cp "$here/scan.py" "$stage/scan.py"
+"$python" -I - "$base" "$stage" "$@" <<'PY'
+import fcntl, json, subprocess, sys, uuid
+from pathlib import Path
+
+base, stage = map(Path, sys.argv[1:3])
+endpoint, project, catalog, token = sys.argv[3:]
+sys.path.insert(0, str(stage))
+import scan
+
+root = Path(project).resolve(strict=True)
+(stage / "catalog.json").write_bytes(scan.read_file(catalog, scan.MAX_OUTPUT))
+(stage / "token").write_bytes(scan.read_file(token, scan.MAX_TOKEN_FILE))
+
+def configure(directory):
+    settings = {"endpoint": endpoint, "root": str(root), "device_id": device,
+                "catalog": str(directory / "catalog.json"), "token_file": str(directory / "token"),
+                "scanner": str(directory / "bin/bumblebee")}
+    (stage / "config.json").write_text(json.dumps(settings))
+
+# Leave a working installation untouched until the new one can deliver a report.
+with (base / "scan.lock").open("a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("Scan already running") from None
+    config = base / "config.json"
+    device = json.loads(scan.read_file(config, scan.MAX_BYTES))["device_id"] if config.exists() else uuid.uuid4().hex
+    configure(stage)
+    result = subprocess.run([sys.executable, "-I", stage / "scan.py", "--config", stage / "config.json"],
+                            timeout=1320)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    configure(base)
+    for name in ("bin/bumblebee", "scan.py", "catalog.json", "token", "config.json"):
+        (stage / name).replace(base / name)
+PY
+case "$platform" in
   Linux)
     unit="$HOME/.config/systemd/user"
     mkdir -p "$unit"
@@ -38,7 +67,7 @@ case "$(uname -s)" in
 Description=Read-only developer dependency scan
 [Service]
 Type=oneshot
-ExecStart="$python" "$base/scan.py" --config "$base/config.json"
+ExecStart="$python" -I "$base/scan.py" --config "$base/config.json"
 TimeoutStartSec=22min
 NoNewPrivileges=true
 UNIT
@@ -58,13 +87,18 @@ UNIT
   Darwin)
     mkdir -p "$HOME/Library/LaunchAgents"
     plist="$HOME/Library/LaunchAgents/local.endpoint-poc.plist"
-    python3 - "$plist" "$python" "$base" <<'PY'
-import plistlib, sys
+    "$python" -I - "$plist" "$python" "$base" <<'PY'
+import plistlib, random, sys
+# Calendar jobs catch up on wake. Spread daily uploads across the noon hour.
+job = {
+    "Label": "local.endpoint-poc",
+    "ProgramArguments": [sys.argv[2], "-I", sys.argv[3]+"/scan.py", "--config", sys.argv[3]+"/config.json"],
+    "StartCalendarInterval": {"Hour": 12, "Minute": random.randrange(60)},
+}
 with open(sys.argv[1], "wb") as stream:
-    plistlib.dump({"Label":"local.endpoint-poc", "ProgramArguments":[sys.argv[2],sys.argv[3]+"/scan.py","--config",sys.argv[3]+"/config.json"], "StartInterval":86400}, stream)
+    plistlib.dump(job, stream)
 PY
     launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "$plist"
     ;;
-  *) echo "Unsupported platform"; exit 1;;
 esac

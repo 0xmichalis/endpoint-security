@@ -1,9 +1,12 @@
 """Authenticated ingestion of deliberately minimized Bumblebee scan records."""
-import hmac
+import contextlib
 import datetime
+import hmac
 import json
 import os
 import re
+import signal
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -14,12 +17,21 @@ TOKEN = os.environ.get("INGEST_TOKEN", "")
 DEVICE = re.compile(r"[0-9a-f]{32}")
 FINDING_KEYS = ("ecosystem", "package_name", "version", "catalog_id", "severity", "confidence")
 SLOTS = threading.BoundedSemaphore(16)
+LOG_LOCK = threading.Lock()
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
 
 
 def validate(payload):
     if not isinstance(payload, dict) or set(payload) != {"device_id", "findings"}:
         raise ValueError("invalid envelope")
-    if not isinstance(payload["device_id"], str) or not DEVICE.fullmatch(payload["device_id"]):
+    device = payload["device_id"]
+    if not isinstance(device, str) or not DEVICE.fullmatch(device) or device == TOKEN:
         raise ValueError("invalid device")
     findings = payload["findings"]
     if not isinstance(findings, list) or len(findings) > MAX_FINDINGS:
@@ -28,23 +40,35 @@ def validate(payload):
         if not isinstance(item, dict) or set(item) != set(FINDING_KEYS):
             raise ValueError("invalid fields")
         if any(not isinstance(value, str) or not 0 < len(value) <= MAX_TEXT
-               or any(ord(char) < 32 or ord(char) == 127 for char in value)
+               or not value.isprintable() or "://" in value or (TOKEN and TOKEN in value)
                for value in item.values()):
             raise ValueError("invalid finding")
     return payload
 
 
 class Handler(BaseHTTPRequestHandler):
-    def setup(self):
-        super().setup()
-        self.connection.settimeout(10)
+    def handle(self):
+        # A per-read socket timeout alone lets a slow upload keep a slot forever.
+        deadline = threading.Timer(self.server.request_timeout, self.expire)
+        deadline.start()
+        try:
+            super().handle()
+        except ConnectionError:
+            pass  # The peer disconnected or the request expired.
+        finally:
+            deadline.cancel()
+
+    def expire(self):
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
 
     def log_message(self, *_):
         pass  # Do not log request headers, paths or client-supplied strings.
 
     def reply(self, status):
         self.send_response(status)
-        self.send_header("Content-Length", "0")
+        if status != 204:
+            self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self):
@@ -53,28 +77,42 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/v1/findings":
             return self.reply(404)
-        supplied = self.headers.get("Authorization", "")
-        if not hmac.compare_digest(supplied.encode(), ("Bearer " + TOKEN).encode()):
+        credentials = self.headers.get_all("Authorization", [])
+        if len(credentials) != 1 or not hmac.compare_digest(
+            credentials[0].encode(), ("Bearer " + TOKEN).encode()
+        ):
             return self.reply(401)
-        length = self.headers.get("Content-Length", "")
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) > 1:
+            return self.reply(400)
+        length = lengths[0] if lengths else ""
         if not length.isascii() or not length.isdecimal() or len(length) > 6:
             return self.reply(411)
-        if not 0 < int(length) <= MAX_BYTES:
+        size = int(length)
+        if not 0 < size <= MAX_BYTES:
             return self.reply(413)
         try:
-            body = self.rfile.read(int(length))
-            if len(body) != int(length):
+            body = self.rfile.read(size)
+            if len(body) != size:
                 return self.reply(400)
-            payload = validate(json.loads(body))
+            payload = validate(json.loads(body, object_pairs_hook=unique_fields))
         except (ValueError, UnicodeError, TimeoutError, RecursionError):
             return self.reply(400)
-        print(json.dumps({"event": "bumblebee_scan", "received_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), **payload}, separators=(",", ":"), ensure_ascii=True), flush=True)
+        event = {
+            "event": "bumblebee_scan",
+            "received_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            **payload,
+        }
+        line = json.dumps(event, separators=(",", ":"))
+        with LOG_LOCK:
+            print(line, flush=True)
         self.reply(204)
 
 
 class Server(ThreadingHTTPServer):
-    daemon_threads = True
+    daemon_threads = False  # Close the listener, then drain accepted requests.
     request_queue_size = 16
+    request_timeout = 10
 
     def process_request(self, request, address):
         if not SLOTS.acquire(blocking=False):
@@ -94,6 +132,9 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    if len(TOKEN) < 32:
-        raise SystemExit("INGEST_TOKEN must contain at least 32 characters")
-    Server(("0.0.0.0", 8080), Handler).serve_forever()
+    if not 32 <= len(TOKEN) <= 256 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", TOKEN):
+        raise SystemExit("Invalid INGEST_TOKEN")
+    # As container PID 1, Python needs an explicit handler for Docker/Kubernetes stops.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    with Server(("0.0.0.0", 8080), Handler) as server, contextlib.suppress(KeyboardInterrupt):
+        server.serve_forever()

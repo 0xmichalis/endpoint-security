@@ -1,0 +1,19 @@
+# Share loopback with the collector so Caddy exercises the example's upstream.
+services:
+  collector:
+    ports: ["127.0.0.1::443"]
+  caddy:
+    image: caddy:2.11.9-alpine
+    network_mode: service:collector
+    volumes: ["./config/Caddyfile.example:/etc/caddy/Caddyfile.example:ro"]
+    command:
+      - sh
+      - -ec
+      - |
+        sed 's|^fleet.example.com |http://fleet.example.com |; s|^scans.example.com |localhost |' /etc/caddy/Caddyfile.example >/tmp/Caddyfile
+        exec caddy run --config /tmp/Caddyfile
+    healthcheck:
+      test: ["CMD", "test", "-s", "/data/caddy/pki/authorities/local/root.crt"]
+      interval: 2s
+      timeout: 2s
+      retries: 10

@@ -1,23 +1,59 @@
-#!/usr/bin/env python3
-"""Run an unprivileged scan and report only exact catalog matches."""
+"""Run an unprivileged scan and report only reviewed catalog matches."""
 import argparse
-import json
 import fcntl
+import http.client
+import json
 import os
-import pathlib
+import re
 import resource
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 MAX_BYTES = 256 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
-KEYS = ("ecosystem", "package_name", "version", "catalog_id", "severity", "confidence")
+MAX_TOKEN = 256
+MAX_TOKEN_FILE = MAX_TOKEN + 2  # Allow a trailing CRLF.
+MAX_FINDINGS = 512
+PROFILES = ("baseline", "project")
+KEYS = ("ecosystem", "package_name", "version", "catalog_id", "confidence")
 
 
-def build_report(raw, device):
+def read_file(path, limit):
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError("expected a regular file")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("file too large")
+    return data
+
+
+def check_root(path):
+    root = Path(path)
+    if (root.resolve(strict=True) != root or root in (Path.home().resolve(), Path("/"))
+            or not root.is_dir() or not os.access(root, os.R_OK | os.X_OK)):
+        raise ValueError("unavailable project directory")
+    return root.stat()
+
+
+def check_endpoint(endpoint):
+    if not isinstance(endpoint, str) or any(char.isspace() for char in endpoint):
+        raise SystemExit("Invalid collector origin")
+    url = urllib.parse.urlsplit(endpoint)
+    if url.scheme != "https":
+        raise SystemExit("HTTPS endpoint required")
+    if (not url.hostname or url.username is not None or url.port == 0
+            or url.path or url.query or url.fragment or url.geturl() != endpoint):
+        raise SystemExit("Endpoint must be an origin")
+
+
+def parse_findings(raw, profile, wildcard_ids):
     if len(raw) > MAX_OUTPUT:
         raise ValueError("oversized scanner output")
     findings = []
@@ -25,81 +61,128 @@ def build_report(raw, device):
     run_id = None
     for line in raw.splitlines():
         record = json.loads(line)
-        if summary is not None:
-            raise ValueError("records after summary")
+        if summary is not None or not isinstance(record, dict):
+            raise ValueError("invalid scan record")
         run_id = run_id or record.get("run_id")
-        if not run_id or record.get("run_id") != run_id:
+        if (not isinstance(run_id, str) or not run_id or record.get("run_id") != run_id
+                or record.get("profile") != profile):
             raise ValueError("mixed scan records")
         if record.get("record_type") == "scan_summary":
             summary = record
-        if record.get("record_type") == "finding":
-            findings.append({key: record[key] for key in KEYS})
-    if (not summary or summary.get("status") != "complete" or summary.get("timed_out", False)
-            or summary.get("findings_emitted") != len(findings) or len(findings) > 512):
-        raise ValueError("incomplete or oversized scan")
-    payload = json.dumps({"device_id": device, "findings": findings}).encode()
-    if len(payload) > MAX_BYTES:
-        raise ValueError("oversized report")
-    return payload
+            continue
+        if record.get("record_type") != "finding" or record.get("finding_type") != "package_exposure":
+            raise ValueError("unexpected scan record")
+        if len(findings) >= MAX_FINDINGS:
+            raise ValueError("too many findings")
+        finding = {key: record[key] for key in KEYS}
+        finding["severity"] = record.get("severity", "unknown")
+        # v0.2.1 distinguishes exact and wildcard matches under a shared ID
+        # only in evidence. If that wording changes, keep the version private.
+        exact = f"exact name+version match (version={finding['version']})"
+        if finding["catalog_id"] in wildcard_ids and record.get("evidence") != exact:
+            finding["version"] = "*"
+        findings.append(finding)
+    if (not summary or summary.get("status") != "complete" or summary.get("timed_out") is not False
+            or type(summary.get("findings_emitted")) is not int
+            or summary["findings_emitted"] != len(findings)):
+        raise ValueError("incomplete scan")
+    return findings
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=pathlib.Path, required=True)
-    parser.add_argument("--test-http", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    config = json.loads(args.config.read_text())
-    url = urllib.parse.urlsplit(config["endpoint"])
-    if url.scheme != "https" and not (args.test_http and url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1")):
-        raise SystemExit("HTTPS endpoint required")
-    if url.path or url.query or url.fragment or url.username or not url.hostname:
-        raise SystemExit("endpoint must be an origin")
-    token = pathlib.Path(config["token_file"]).read_text().strip()
-    if len(token) < 32:
-        raise SystemExit("invalid token")
-    lock = args.config.parent / "scan.lock"
-    with lock.open("a") as lockfile:
-        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_scans(config, token)
+def scan_profile(config, profile, wildcard_ids):
+    cmd = [config["scanner"], "scan", "--profile", profile,
+           "--exposure-catalog", config["catalog"], "--findings-only", "--max-duration", "10m"]
+    if profile == "project":
+        cmd.extend(["--root", config["root"]])
+
+    def limit():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT, MAX_OUTPUT))
+
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostics:
+        subprocess.run(cmd, stdout=output, stderr=diagnostics, check=True, timeout=630, preexec_fn=limit)
+        # v0.2.1 can report status=complete after parse errors or access denials.
+        # OS-protected locations are expected only in the default baseline.
+        diagnostics.seek(0)
+        for line in diagnostics:
+            level = json.loads(line)["level"]
+            if level != "info" and not (level == "debug" and profile == "baseline"):
+                raise SystemExit(f"Bumblebee skipped metadata in {profile}. Withholding incomplete scan.")
+        output.seek(0)
+        return parse_findings(output.read(MAX_OUTPUT + 1), profile, wildcard_ids)
 
 
 def run_scans(config, token):
-    all_findings = []
-    for profile in config.get("profiles", ["baseline", "project"]):
-        if profile not in ("baseline", "project"):
-            raise ValueError("unsupported scan profile")
-        all_findings.extend(scan_profile(config, profile))
-    if len(all_findings) > 512:
-        raise ValueError("too many findings")
-    payload = json.dumps({"device_id": uuid.UUID(config["device_id"]).hex, "findings": all_findings}).encode()
+    if "profiles" in config and config["profiles"] != list(PROFILES):
+        raise ValueError("both scan profiles are required")
+    if not isinstance(config["device_id"], str):
+        raise TypeError("invalid device")
+    device = uuid.UUID(config["device_id"]).hex
+    root = check_root(config["root"])
+    catalog = read_file(config["catalog"], MAX_OUTPUT)
+    entries = json.loads(catalog)["entries"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("empty exposure catalog")
+    wildcard_ids = {entry["id"] for entry in entries if entry["versions"] == ["*"]}
+
+    # Both profiles must use the same catalog even during an operator update.
+    findings = []
+    with tempfile.TemporaryDirectory() as temp:
+        snapshot = Path(temp) / "catalog.json"
+        snapshot.write_bytes(catalog)
+        scan_config = {**config, "catalog": str(snapshot)}
+        for profile in PROFILES:
+            findings.extend(scan_profile(scan_config, profile, wildcard_ids))
+            if len(findings) > MAX_FINDINGS:
+                raise ValueError("too many findings")
+    if not os.path.samestat(root, check_root(config["root"])):
+        raise ValueError("project directory changed during scan")
+    payload = json.dumps({"device_id": device, "findings": findings}, separators=(",", ":")).encode()
     if len(payload) > MAX_BYTES:
         raise ValueError("oversized report")
     send(config, token, payload)
 
 
-def scan_profile(config, profile):
-    with tempfile.TemporaryFile() as output:
-        def limit():
-            resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT, MAX_OUTPUT))
-        cmd = [config["scanner"], "scan", "--profile", profile,
-               "--exposure-catalog", config["catalog"], "--findings-only", "--max-duration", "10m"]
-        if profile == "project":
-            cmd.extend(["--root", config["root"]])
-        subprocess.run(cmd, stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=630, preexec_fn=limit)
-        output.seek(0)
-        return json.loads(build_report(output.read(MAX_OUTPUT + 1), uuid.UUID(config["device_id"]).hex))["findings"]
-
 def send(config, token, payload):
-    request = urllib.request.Request(config["endpoint"] + "/v1/findings", data=payload,
-                                     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    # Never forward credentials through redirects.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as result:
-        if result.status != 204:
-            raise RuntimeError("unexpected collector response")
+
+    request = urllib.request.Request(config["endpoint"] + "/v1/findings", data=payload,
+                                     headers={"Content-Type": "application/json"})
+    request.add_unredirected_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as result:
+            if result.status != 204:
+                raise SystemExit("Unexpected collector response")
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise SystemExit(f"Collector returned HTTP {error.code}") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise SystemExit("Could not reach collector") from None
+
+
+def main():
+    if os.geteuid() == 0:
+        raise SystemExit("Run the scanner as the developer")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args()
+    lock = args.config.parent / "scan.lock"
+    with lock.open("a") as lockfile:
+        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        config = json.loads(read_file(args.config, MAX_BYTES))
+        check_endpoint(config["endpoint"])
+        token = read_file(config["token_file"], MAX_TOKEN_FILE).decode("ascii").rstrip("\r\n")
+        if not 32 <= len(token) <= MAX_TOKEN or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+            raise SystemExit("Invalid token")
+        run_scans(config, token)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BlockingIOError:
+        raise SystemExit("Scan already running") from None
+    except (KeyError, TypeError, ValueError, OSError, RecursionError, subprocess.SubprocessError):
+        # Paths, scanner output and request details must stay out of service logs.
+        raise SystemExit("Invalid scan inputs or incomplete scan. No report sent.") from None
