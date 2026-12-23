@@ -1,62 +1,142 @@
 # Fleet + Bumblebee endpoint security PoC
 
-Fleet provides centrally managed osquery telemetry, while Bumblebee checks local developer dependency/extension/config metadata against a reviewed exposure catalog. Neither establishes absence of malware or replaces dedicated EDR containment. No production deployment is performed here.
+Deploy Fleet and the findings collector together for a pilot. Keep them as separate services with independent credentials, updates and failure handling. A collector outage should not interrupt Fleet check-ins.
 
-## Server: Compose
+| Component | Runs as | Job |
+| --- | --- | --- |
+| Fleet | Server with MySQL and Redis | Manage enrolled hosts, osquery configuration and telemetry |
+| fleetd | Privileged agent on each host | Check in with Fleet and run the configured queries |
+| Bumblebee | Scheduled job as the developer | Match local package, extension and tool metadata against a reviewed catalog |
+| Collector | Unprivileged HTTP service | Authenticate a minimized report and append it to stdout |
 
-Require Docker Compose v2 and OpenSSL. Run from the repo root:
+Bumblebee runs on the endpoint. Putting the scanner in the server container would scan the server's files. [Fleet scripts run as root by default](https://fleetdm.com/guides/scripts). Keep the [per-user scan](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/deployment-macos.md) under the developer's account so it uses the intended home directory. Fleet and scanner identities are independent.
+
+Run the commands below from the repository root. Choose **one** server setup. Each fresh deployment needs its own private `.env`. Keep it for subsequent starts and never send it to developers.
+
+## Server with Docker Compose
+
+Install Docker Compose v2 or newer and OpenSSL. The Fleet image requires linux/amd64. Generation refuses to replace an existing file.
 
 ```sh
 bash config/init-env.sh
-docker compose up --build --wait --wait-timeout 300
 ```
 
-Open the Fleet setup page at http://127.0.0.1:1337 locally (create the admin, organization and HTTPS server URL). The collector is on loopback port 8080. For remote clients deploy a TLS-terminating reverse proxy on the server (sample Caddy configuration in config/Caddyfile.example), use trusted certificates and restrict Fleet administration to VPN/authorized operators. Never expose the loopback HTTP listener to the internet or disable TLS verification on clients. Provide developers the Fleet HTTPS URL and collector HTTPS origin. The two services do not share credentials. Use the same security log pipeline for Fleet result/status logs and collector stdout. Docker collector log rotation is bounded; ship to a SIEM for durable access and alerting.
-
-## Developer: macOS or Linux
-
-1. Fleet admin generates the official platform-specific fleetd enrollment package in Fleet **Hosts → Add hosts**. Deliver via an authenticated internal channel. Verify the download's trusted provenance. Install that package with `bash client/enroll-fleet.sh /path/to/verified-fleet-package` (explicit installation confirmation and sudo), or using the OS-native installer (`sudo dpkg -i ...deb`, `sudo rpm -i ...rpm`, or `sudo installer -pkg ...pkg -target /` on macOS). Only Fleet's official enrollment package needs elevated privileges. Confirm host check-in in Fleet. Do not copy enrollment secrets into public repos or scripts.
-2. Fleet administrator enables osquery eventing using config/agent-options.yml (merge into existing options). Pilot queries, then schedule platform-appropriate process, socket and file event queries. See [Fleet evented tables](https://fleetdm.com/guides/osquery-evented-tables-overview). Example reports: `SELECT pid,parent,path,time FROM process_events;` and `SELECT pid,remote_address,remote_port,time FROM socket_events;` on Linux with a compatible event publisher; macOS uses the platform-specific EndpointSecurity tables with Full Disk Access. Confirm known harmless process execution and network events are actually recorded; event collection isn't automatic merely because a host enrolls.
-3. Install Go 1.25+ (official distribution) and Python 3, with systemd user services on Linux or a user login session on macOS. Obtain a reviewed Bumblebee exposure catalog and collector token file securely. Default catalog in this repo contains only a fabricated fixture; replace with real reviewed catalogs.
-4. As the developer, run:
-
 ```sh
-bash client/install.sh https://scans.example.com "$HOME/code" /path/to/reviewed-catalog.json /path/to/token-file
+docker compose up --detach --build --wait --wait-timeout 300
 ```
 
-The installer pins Bumblebee v0.2.1, runs its self-test, performs the first scan, and schedules daily baseline + project scans. The user-level service scans only the current account and chosen development tree; no OS remediation. The systemd timer runs while the user manager is active; launchd requires the logged-in user. Run on demand with `python3 ~/.local/share/endpoint-poc/scan.py --config ~/.local/share/endpoint-poc/config.json`. To uninstall scheduling on Linux use `systemctl --user disable --now endpoint-poc.timer`; macOS use `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.endpoint-poc.plist`. Remove only this PoC's files after confirming the service is stopped. Fleetd has its own official uninstall process.
+Open [Fleet setup](http://127.0.0.1:1337) locally and create the administrator and organization. Set the server URL to the trusted Fleet HTTPS origin. The collector listens on host loopback port 8080 and has a separate Compose network from Fleet, MySQL and Redis.
 
-## Kubernetes
+## Server with Kubernetes
 
-A single-node-style PoC stack is provided in k8s/stack.yaml (persistent MySQL/Redis, one Fleet replica, collector). Require an amd64 worker, default dynamic storage class, ingress controller and valid certificates. Create namespace first and generate secrets locally if not already done. Build collector and push to your private registry or load into kind/minikube; replace its image in the manifest with the immutable registry digest. 
+For a fresh local pilot use Docker, kind, kubectl, OpenSSL and an amd64 worker. These commands create a dedicated cluster with dynamic storage. The collector image is loaded locally. For a shared registry, publish the image privately and set its immutable digest in [the stack](k8s/stack.yaml).
 
 ```sh
-kubectl create namespace endpoint-poc
+kind create cluster --name endpoint-poc --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+```
+
+```sh
+docker build --tag endpoint-poc-collector:local collector
+```
+
+```sh
+kind load docker-image endpoint-poc-collector:local --name endpoint-poc
+```
+
+```sh
+kubectl --context kind-endpoint-poc create namespace endpoint-poc --save-config
+```
+
+```sh
 bash config/init-env.sh
-kubectl -n endpoint-poc create secret generic endpoint-poc --from-env-file=.env
-kubectl apply -f k8s/stack.yaml
-kubectl -n endpoint-poc rollout status deployment/fleet --timeout=10m
-kubectl -n endpoint-poc rollout status deployment/collector --timeout=5m
 ```
 
-Before exposing Fleet through ingress, initialize its admin through a private local port-forward (`kubectl -n endpoint-poc port-forward svc/fleet 1337:1337`). Adjust k8s/ingress.example.yaml DNS/TLS/ingress class before applying it, then use the same developer steps. The manifests deliberately do not create external DNS or certificates. Deploy only inside a dedicated controlled cluster; enforce ingress-controller/network policies preventing other workloads from reaching data stores, use managed TLS-enabled/authenticated MySQL/Redis and persistent Fleet logs before production. Fleet vulnerability DB and log volumes are ephemeral here; forward logs to durable storage. Do not horizontally scale the single-replica in-place migration arrangement.
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc create secret generic endpoint-poc --from-env-file=.env
+```
 
-## Test
+```sh
+kubectl --context kind-endpoint-poc apply -f k8s/stack.yaml
+```
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc rollout status deployment/fleet --timeout=10m
+```
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc rollout status deployment/collector --timeout=5m
+```
+
+```sh
+kubectl --context kind-endpoint-poc -n endpoint-poc port-forward svc/fleet 1337:1337
+```
+
+Open [Fleet setup](http://127.0.0.1:1337) locally and create the administrator and organization before exposing ingress. Set Fleet's HTTPS server URL. Keep a single Fleet replica for the in-place database migration. MySQL and Redis have persistent volumes. Fleet's vulnerability database and logs are ephemeral.
+
+Use a dedicated namespace and a [network plugin that enforces NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/). Only Fleet pods in that namespace should reach the stores. The collector needs no outbound connections. Verify enforcement before connecting real endpoints.
+
+## Remote access and logs
+
+Keep Fleet administration private and restrict it to authorized operators. The [Caddy example](config/Caddyfile.example) and [ingress example](k8s/ingress.example.yaml) route the **entire Fleet site**, including setup and administration. Apply your VPN or access controls first. Configure your own DNS names, ingress controller and trusted TLS certificates. Publish only `/v1/findings` on the scanner origin. Keep backend HTTP listeners private.
+
+Ship Fleet's rotating `/logs/status.log` and `/logs/result.log` and the collector's stdout to the same protected log service. The Compose collector keeps five 10 MB log files. Rotate and export records before local retention expires. Treat package names and Fleet logs as sensitive.
+
+## Enroll a developer host
+
+1. Generate the platform-specific fleetd package in Fleet under **Hosts → Add hosts**. Deliver it over an authenticated channel and verify its provenance. Install it with the native installer or [the confirmation wrapper](client/enroll-fleet.sh). Only the Fleet package requires elevation. Verify check-in in Fleet.
+2. Merge [agent options](config/agent-options.yml) into the existing configuration. Enable the appropriate [event publishers](https://fleetdm.com/guides/osquery-evented-tables-overview) and schedule queries for each platform. On Linux, pilot `process_events` and `socket_events` with a compatible publisher. On macOS, check EndpointSecurity permissions and Full Disk Access. Verify that a known process and network event actually appear.
+3. Install a supported Go toolchain (1.25 or newer) and Python 3. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin, a reviewed catalog and just the `INGEST_TOKEN` value through an authenticated channel. The [included catalog](config/catalog.json) is a synthetic test fixture.
+
+Store the catalog and a private, single-line token file outside the checkout at `../endpoint-private/catalog.json` and `../endpoint-private/token`. Use a specific development directory such as `$HOME/code`. Read the collector origin without a trailing slash, path or credentials.
+
+```sh
+read -r collector_origin
+```
+
+```sh
+bash client/install.sh "$collector_origin" "$HOME/code" ../endpoint-private/catalog.json ../endpoint-private/token
+```
+
+The installer pins [Bumblebee v0.2.1](https://github.com/perplexityai/bumblebee/tree/v0.2.1), runs its self-test and uploads a first report before replacing the installed files. It schedules daily scans and retains the device ID on reinstall. Rerun it to refresh the catalog or token. The baseline includes user and shared system package directories. The project scan uses the chosen tree. Neither runs package-manager commands or remediates the host.
+
+To run on demand as the developer, use
+
+```sh
+python3 -I "$HOME/.local/share/endpoint-poc/scan.py" --config "$HOME/.local/share/endpoint-poc/config.json"
+```
+
+To stop scheduling on Linux, run
+
+```sh
+systemctl --user disable --now endpoint-poc.timer
+```
+
+To stop scheduling on macOS, run
+
+```sh
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.endpoint-poc.plist"
+```
+
+Confirm the job has stopped before removing PoC files. Uninstall fleetd separately using Fleet's official procedure.
+
+## Reading reports
+
+- A report combines two [complete snapshots](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/state-model.md). Missing or replaced project directories, scanner warnings or errors, mismatched summaries and interrupted uploads cannot establish a clean result. Alert on stale reports. Even a complete scan covers only supported metadata and the operator's catalog.
+- Use one nonempty JSON catalog up to 4 MiB. Each profile gets ten minutes and 4 MiB of output. A report contains at most 512 findings and 256 KiB. Only an opaque device ID and six finding fields are sent. Unspecified severity becomes `unknown`. Wildcard matches use `*` for the version to keep raw local paths and private URLs out of reports.
+- The collector appends events. It has no durable state or deduplication. A shared bearer token lets any holder impersonate a device. Before production, require revocable per-device identity, rate limits, replay protection, durable logs, authenticated TLS data stores and restricted Fleet privileges. Neither tool proves absence of malware or provides EDR containment.
+
+## Tests
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py'
-go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
-# Include GOBIN or GOPATH/bin in PATH.
-bash tests/e2e.sh
 ```
 
-The Compose test uses a fresh unique Compose project and ephemeral credentials; ports 1337 and 8080 must be free, and .env must not exist. Tests create a real Fleet admin, retrieve its enrollment secret, enroll a synthetic osquery identity through Fleet's real osquery protocol over loopback HTTP, and obtain agent config. This is **protocol integration**, not a real fleetd install or OS event capture. Exercises real Bumblebee against a fabricated local npm lockfile, authenticated ingestion, unauthorized/malformed/interrupted upload denial, and absence of raw paths and tokens in logs. The CI job runs this test. Docker and the Go compiler were not available in the authoring executor, so no local end-to-end pass is claimed.
+```sh
+GOBIN="$HOME/go/bin" go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
+```
 
-## Boundaries
+```sh
+PATH="$HOME/go/bin:$PATH" bash tests/e2e.sh
+```
 
-- Bumblebee runs unprivileged, never executes project/package tooling, and has bounded scans, report size, and a lock preventing overlapping invocations. Incomplete/mixed runs do not report clean snapshots. Summary status determines completeness per upstream documentation. The collector accepts only an opaque device ID and exact catalog finding metadata, not source paths, config, environment values or raw logs. Finding values may still reveal private package names; treat logs as sensitive.
-- The collector is append-only and never clears findings itself. Interrupted uploads are rejected rather than recorded as clean snapshots; repeat delivery can produce duplicate log events, so the SIEM must implement deduplication before presenting current-state findings. A complete report is merely evidence of exposure matches in scanned metadata; absence of a recent report or unsupported ecosystems is unknown, not clean. Catalog freshness is operator-controlled; update reviewed catalogs regularly. No automated quarantine.
-- PoC shared write-only bearer token is not device authentication: any token holder can spoof device IDs. Production requires per-device credentials, enforced identities, rotation/revocation, authenticated rate limiting, replay/deduplication, and durable SIEM storage with freshness alerts. Fleet and scanner identities are not automatically joined.
-- Fleet fleetd can perform privileged actions; tightly scope admin access and require approvals before remediation. Never permit agentic tools arbitrary production scripts or queries.
-
-References: [Fleet Compose deployment](https://fleetdm.com/guides/deploy-fleet-on-docker-compose), [Fleet enrollment](https://fleetdm.com/guides/enroll-hosts), [Bumblebee v0.2.1](https://github.com/perplexityai/bumblebee/tree/v0.2.1), [snapshot semantics](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/state-model.md).
+Leave loopback ports 1337 and 8080 free. The test creates a separate Compose project and temporary credentials. It verifies Fleet setup, synthetic osquery enrollment and config retrieval, both real Bumblebee profiles, TLS through Caddy, rejected uploads and redaction. Native fleetd installation and OS event capture require a pilot host.
