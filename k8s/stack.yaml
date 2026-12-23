@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: endpoint-poc}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mysql, namespace: endpoint-poc}
+spec:
+  selector: {app: mysql}
+  ports: [{port: 3306}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: mysql, namespace: endpoint-poc}
+spec:
+  serviceName: mysql
+  replicas: 1
+  selector: {matchLabels: {app: mysql}}
+  template:
+    metadata: {labels: {app: mysql}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: mysql
+        image: mysql:8.4.7
+        env:
+        - {name: MYSQL_DATABASE, value: fleet}
+        - {name: MYSQL_USER, value: fleet}
+        - name: MYSQL_PASSWORD
+          valueFrom: {secretKeyRef: {name: endpoint-poc, key: MYSQL_PASSWORD}}
+        - name: MYSQL_ROOT_PASSWORD
+          valueFrom: {secretKeyRef: {name: endpoint-poc, key: MYSQL_ROOT_PASSWORD}}
+        ports: [{containerPort: 3306}]
+        volumeMounts: [{name: database, mountPath: /var/lib/mysql}]
+        readinessProbe:
+          exec: {command: [mysqladmin, ping, "-h", 127.0.0.1, "--silent"]}
+  volumeClaimTemplates:
+  - metadata: {name: database}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 10Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: endpoint-poc}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: redis, namespace: endpoint-poc}
+spec:
+  serviceName: redis
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: redis
+        image: redis:7.4.7
+        args: ["redis-server", "--appendonly", "yes"]
+        volumeMounts: [{name: data, mountPath: /data}]
+        readinessProbe:
+          exec: {command: [redis-cli, ping]}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: fleet, namespace: endpoint-poc}
+spec:
+  selector: {app: fleet}
+  ports: [{port: 1337, targetPort: 1337}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fleet, namespace: endpoint-poc}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: fleet}}
+  template:
+    metadata: {labels: {app: fleet}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/arch: amd64}
+      securityContext: {fsGroup: 101}
+      containers:
+      - name: fleet
+        image: fleetdm/fleet:v4.96.1
+        command: [sh, -c, "/usr/bin/fleet prepare db --no-prompt && exec /usr/bin/fleet serve"]
+        env:
+        - {name: FLEET_MYSQL_ADDRESS, value: "mysql:3306"}
+        - {name: FLEET_MYSQL_DATABASE, value: fleet}
+        - {name: FLEET_MYSQL_USERNAME, value: fleet}
+        - name: FLEET_MYSQL_PASSWORD
+          valueFrom: {secretKeyRef: {name: endpoint-poc, key: MYSQL_PASSWORD}}
+        - {name: FLEET_REDIS_ADDRESS, value: "redis:6379"}
+        - {name: FLEET_SERVER_ADDRESS, value: "0.0.0.0:1337"}
+        - {name: FLEET_SERVER_TLS, value: "false"}
+        - name: FLEET_SERVER_PRIVATE_KEY
+          valueFrom: {secretKeyRef: {name: endpoint-poc, key: FLEET_SERVER_PRIVATE_KEY}}
+        - {name: FLEET_VULNERABILITIES_DATABASES_PATH, value: /vulndb}
+        - {name: FLEET_OSQUERY_STATUS_LOG_PLUGIN, value: filesystem}
+        - {name: FLEET_FILESYSTEM_STATUS_LOG_FILE, value: /logs/status.log}
+        - {name: FLEET_FILESYSTEM_RESULT_LOG_FILE, value: /logs/result.log}
+        ports: [{containerPort: 1337}]
+        readinessProbe:
+          httpGet: {path: /healthz, port: 1337}
+        startupProbe:
+          httpGet: {path: /healthz, port: 1337}
+          failureThreshold: 40
+          periodSeconds: 10
+        volumeMounts: [{name: vulndb, mountPath: /vulndb}, {name: logs, mountPath: /logs}]
+      volumes:
+      - {name: vulndb, emptyDir: {}}
+      - {name: logs, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: collector, namespace: endpoint-poc}
+spec:
+  selector: {app: collector}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: collector, namespace: endpoint-poc}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: collector}}
+  template:
+    metadata: {labels: {app: collector}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: collector
+        image: endpoint-poc-collector:local
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: INGEST_TOKEN
+          valueFrom: {secretKeyRef: {name: endpoint-poc, key: INGEST_TOKEN}}
+        ports: [{containerPort: 8080}]
+        readinessProbe:
+          httpGet: {path: /healthz, port: 8080}
+        resources:
+          requests: {cpu: 50m, memory: 32Mi}
+          limits: {cpu: 500m, memory: 128Mi}
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

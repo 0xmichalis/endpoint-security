@@ -1,0 +1,4 @@
+# Merge into Fleet Settings > Organization settings > Agent options.
+# Enable eventing; apply appropriate platform-specific event publishers after pilot.
+command_line_flags:
+  disable_events: false

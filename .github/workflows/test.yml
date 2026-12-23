@@ -1,0 +1,17 @@
+name: PoC tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  compose-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.5'
+          cache: false
+      - run: go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
+      - run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - run: bash tests/e2e.sh

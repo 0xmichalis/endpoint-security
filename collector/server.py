@@ -1,0 +1,99 @@
+"""Authenticated ingestion of deliberately minimized Bumblebee scan records."""
+import hmac
+import datetime
+import json
+import os
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MAX_BYTES = 256 * 1024
+MAX_FINDINGS = 512
+MAX_TEXT = 256
+TOKEN = os.environ.get("INGEST_TOKEN", "")
+DEVICE = re.compile(r"[0-9a-f]{32}")
+FINDING_KEYS = ("ecosystem", "package_name", "version", "catalog_id", "severity", "confidence")
+SLOTS = threading.BoundedSemaphore(16)
+
+
+def validate(payload):
+    if not isinstance(payload, dict) or set(payload) != {"device_id", "findings"}:
+        raise ValueError("invalid envelope")
+    if not isinstance(payload["device_id"], str) or not DEVICE.fullmatch(payload["device_id"]):
+        raise ValueError("invalid device")
+    findings = payload["findings"]
+    if not isinstance(findings, list) or len(findings) > MAX_FINDINGS:
+        raise ValueError("invalid findings")
+    for item in findings:
+        if not isinstance(item, dict) or set(item) != set(FINDING_KEYS):
+            raise ValueError("invalid fields")
+        if any(not isinstance(value, str) or not 0 < len(value) <= MAX_TEXT
+               or any(ord(char) < 32 or ord(char) == 127 for char in value)
+               for value in item.values()):
+            raise ValueError("invalid finding")
+    return payload
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
+    def log_message(self, *_):
+        pass  # Do not log request headers, paths or client-supplied strings.
+
+    def reply(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        self.reply(200 if self.path == "/healthz" else 404)
+
+    def do_POST(self):
+        if self.path != "/v1/findings":
+            return self.reply(404)
+        supplied = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied.encode(), ("Bearer " + TOKEN).encode()):
+            return self.reply(401)
+        length = self.headers.get("Content-Length", "")
+        if not length.isascii() or not length.isdecimal() or len(length) > 6:
+            return self.reply(411)
+        if not 0 < int(length) <= MAX_BYTES:
+            return self.reply(413)
+        try:
+            body = self.rfile.read(int(length))
+            if len(body) != int(length):
+                return self.reply(400)
+            payload = validate(json.loads(body))
+        except (ValueError, UnicodeError, TimeoutError, RecursionError):
+            return self.reply(400)
+        print(json.dumps({"event": "bumblebee_scan", "received_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), **payload}, separators=(",", ":"), ensure_ascii=True), flush=True)
+        self.reply(204)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 16
+
+    def process_request(self, request, address):
+        if not SLOTS.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            SLOTS.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            SLOTS.release()
+
+
+if __name__ == "__main__":
+    if len(TOKEN) < 32:
+        raise SystemExit("INGEST_TOKEN must contain at least 32 characters")
+    Server(("0.0.0.0", 8080), Handler).serve_forever()

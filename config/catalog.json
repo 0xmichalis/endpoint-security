@@ -1,0 +1,1 @@
+{"schema_version":"0.2.0","entries":[{"id":"poc-fixture","name":"Synthetic PoC package, not a real advisory","ecosystem":"npm","package":"poc-fixture-compromised","versions":["0.0.1"],"severity":"critical"}]}

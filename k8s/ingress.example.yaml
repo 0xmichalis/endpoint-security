@@ -1,0 +1,22 @@
+# Replace hostnames, ingress class, TLS secret (existing trusted cert).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: endpoint-poc, namespace: endpoint-poc}
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts: [fleet.example.com, scans.example.com]
+    secretName: endpoint-poc-tls
+  rules:
+  - host: fleet.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend: {service: {name: fleet, port: {number: 1337}}}
+  - host: scans.example.com
+    http:
+      paths:
+      - path: /v1/findings
+        pathType: Exact
+        backend: {service: {name: collector, port: {number: 8080}}}
