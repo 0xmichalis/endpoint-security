@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from config import device
+from config import build_catalog, device
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,6 +48,49 @@ class InitEnv(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list(self.root.iterdir()), [generator])
         self.assertNotIn(b"sentinel", result.stdout + result.stderr)
+
+
+class CatalogImport(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "antv-mini-shai-hulud.json"
+        self.entry = {"ecosystem": "npm", "package": "@@antv/g2", "id": "test", "severity": "critical",
+                      "source": "local reference", "versions": ["5.5.8"]}
+
+    def build(self, *entries):
+        self.path.write_text(json.dumps({"schema_version": "0.2.0", "entries": entries}))
+        return json.loads(build_catalog.build(self.root))["entries"]
+
+    def test_scoped_name_exact_versions_and_provenance(self):
+        result, = self.build(self.entry)
+        self.assertEqual(result["package"], "@antv/g2")
+        self.assertEqual(result["source"], build_catalog.UPSTREAM + "/" + self.path.name)
+        self.assertEqual(result["versions"], ["5.5.8"])
+        self.path.unlink()
+        self.path = self.root / "other.json"
+        with self.assertRaises(ValueError):
+            self.build(self.entry)
+
+    def test_invalid_or_duplicate_entries_and_private_urls(self):
+        with self.assertRaises(ValueError):
+            self.build(self.entry, self.entry)
+        for versions in ("5.5.8", [], ["*"], [""], ["5.5.8", "5.5.8"]):
+            with self.assertRaises(ValueError):
+                self.build({**self.entry, "versions": versions})
+        for url in ("https://sentinel@example.org", "https://example.org/?key=sentinel"):
+            with self.assertRaises(ValueError) as error:
+                self.build({**self.entry, "source": url})
+            self.assertNotIn("sentinel", str(error.exception))
+
+    def test_verification_limits(self):
+        with patch.object(build_catalog, "MAX_CASES", 2):
+            self.assertEqual(len(self.build(self.entry)), 1)
+            with self.assertRaises(ValueError):
+                self.build({**self.entry, "versions": ["1", "2"]})
+        with patch.object(build_catalog, "MAX_BYTES", 64), self.assertRaises(ValueError):
+            self.build(self.entry)
 
 
 class DeviceRegistry(unittest.TestCase):
@@ -145,6 +188,7 @@ class Installer(unittest.TestCase):
             (base / "catalog.json").write_text("previous")
             # The invalid token must stop installation before any scan or scheduling.
             (home / "token").write_text("sentinel" * 5 + "\nextra")
+            (home / "token").chmod(0o600)
             for name, body in {
                 "go": 'mkdir -p "$GOBIN"\ncp /bin/true "$GOBIN/bumblebee"',
                 "uname": "echo Linux",
