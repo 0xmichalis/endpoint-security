@@ -251,4 +251,4 @@ PATH="$HOME/go/bin:$PATH" python3 tests/check_catalog.py
 PATH="$HOME/go/bin:$PATH" bash tests/e2e.sh
 ```
 
-Leave loopback ports 1337 and 8080 free. The test creates a separate Compose project and temporary credentials. It verifies Fleet setup, synthetic osquery enrollment and config retrieval, both real Bumblebee profiles, TLS through Caddy, rejected uploads and redaction. It runs the installer with the prebuilt Bumblebee binary and a simulated macOS scheduler. Native scheduling, fleetd installation and OS event capture require a pilot host.
+Leave loopback ports 1337 and 8080 free. The test creates a separate Compose project and temporary credentials. It verifies Fleet setup, synthetic osquery enrollment and config retrieval, both real Bumblebee profiles, TLS through Caddy, rejected uploads and redaction. The installer uses the prebuilt Bumblebee binary, fixture-only scan roots and a simulated macOS scheduler. Default host coverage, native scheduling, fleetd installation and OS event capture require a pilot host.

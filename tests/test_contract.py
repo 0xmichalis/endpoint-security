@@ -152,6 +152,18 @@ class ScanDelivery(unittest.TestCase):
                     scan.main()
             self.assertEqual(run.call_count, 3)
 
+    def test_baseline_warning_withholds_report_and_keeps_paths_private(self):
+        def partial(cmd, stdout, stderr, **kwargs):
+            self.assertNotIn("--root", cmd)
+            stdout.write(records(summary(profile="baseline")))
+            stderr.write(records({"level": "warn", "path": "sentinel"}))
+
+        with patch.object(scan.subprocess, "run", partial), self.assertRaises(SystemExit) as error:
+            scan.run_scans(self.config, "fixture-token")
+        self.assertIn("baseline", str(error.exception))
+        self.assertNotIn("sentinel", str(error.exception))
+        self.send.assert_not_called()
+
     def test_require_a_private_regular_credential(self):
         token = self.base / "token"
         token.write_text(f"ep1.{DEVICE}." + "a" * 64)

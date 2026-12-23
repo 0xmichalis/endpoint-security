@@ -86,7 +86,20 @@ def install_client(home, project):
     for name, body in {
         "uname": "echo Darwin",
         "launchctl": 'echo "$1" >> "$HOME/launchctl.calls"',
-        "go": 'mkdir -p "$GOBIN"\ncp "$BUMBLEBEE" "$GOBIN/bumblebee"',
+        "go": 'mkdir -p "$GOBIN"\ncp "$HOME/bin/test-scanner" "$GOBIN/bumblebee"',
+        # A temporary HOME alone still scans the runner's shared package trees.
+        # Keep both real profiles confined to this test's inert metadata.
+        "test-scanner": (
+            'if [ "$1" = scan ]; then\n'
+            '  [ "$2" = --profile ] || exit 1\n'
+            '  case "$3" in\n'
+            '    baseline) set -- "$@" --root "$HOME/.nvm/versions" ;;\n'
+            '    project) case " $* " in *" --root $HOME/code "*) ;; *) exit 1 ;; esac ;;\n'
+            '    *) exit 1 ;;\n'
+            '  esac\n'
+            'fi\n'
+            'exec "$BUMBLEBEE" "$@"'
+        ),
     }.items():
         command = tools / name
         command.write_text("#!/bin/sh\n" + body + "\n")
