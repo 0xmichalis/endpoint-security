@@ -1,6 +1,6 @@
 services:
   mysql:
-    image: mysql:8.4.7
+    image: mysql:8.4.13.1
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?generate .env}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?generate .env}
@@ -13,7 +13,7 @@ services:
       timeout: 5s
       retries: 30
   redis:
-    image: redis:7.4.7
+    image: redis:7.4.12
     command: ["redis-server", "--appendonly", "yes"]
     volumes: [redis:/data]
     healthcheck:
@@ -22,7 +22,7 @@ services:
       timeout: 3s
       retries: 30
   fleet-init:
-    image: alpine:3.22.2
+    image: alpine:3.22.8
     command: ["sh", "-c", "chown -R 100:101 /data /logs /vulndb"]
     volumes: [fleet-data:/data, fleet-logs:/logs, vuln:/vulndb]
   fleet:
@@ -46,6 +46,7 @@ services:
       FLEET_OSQUERY_STATUS_LOG_PLUGIN: filesystem
       FLEET_FILESYSTEM_STATUS_LOG_FILE: /logs/status.log
       FLEET_FILESYSTEM_RESULT_LOG_FILE: /logs/result.log
+      FLEET_FILESYSTEM_ENABLE_LOG_ROTATION: "true"
     volumes: [fleet-data:/fleet, fleet-logs:/logs, vuln:/vulndb]
     ports: ["127.0.0.1:1337:1337"]
     healthcheck:
@@ -55,6 +56,8 @@ services:
       retries: 40
   collector:
     build: collector
+    networks: [ingest]
+    stop_grace_period: 15s
     environment:
       INGEST_TOKEN: ${INGEST_TOKEN:?generate .env}
     ports: ["127.0.0.1:8080:8080"]
@@ -71,6 +74,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+networks:
+  ingest:
 volumes:
   mysql:
   redis:

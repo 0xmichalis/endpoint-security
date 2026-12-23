@@ -1,8 +1,10 @@
 fleet.example.com {
-    reverse_proxy 127.0.0.1:1337
+	reverse_proxy 127.0.0.1:1337
 }
+
 scans.example.com {
-    @ingest path /v1/findings
-    reverse_proxy @ingest 127.0.0.1:8080
-    respond 404
+	route {
+		reverse_proxy /v1/findings 127.0.0.1:8080
+		respond 404
+	}
 }
