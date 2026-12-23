@@ -1,0 +1,148 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: endpoint-security
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: private-gateway}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: endpoint-gateway}
+    ports: [{port: 1337, protocol: TCP}, {port: 8080, protocol: TCP}]
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: fleet-dependencies}
+spec:
+  podSelector: {matchLabels: {app: fleet}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: kube-system}
+      podSelector:
+        matchLabels: {k8s-app: kube-dns}
+    ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+  - to:
+    - ipBlock: {cidr: 10.0.0.0/8}
+    - ipBlock: {cidr: 172.16.0.0/12}
+    - ipBlock: {cidr: 192.168.0.0/16}
+    ports: [{port: 3306, protocol: TCP}, {port: 6379, protocol: TCP}]
+  - to:
+    - ipBlock: {cidr: 0.0.0.0/0, except: [127.0.0.0/8, 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}
+    ports: [{port: 443, protocol: TCP}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: fleet}
+spec:
+  selector: {app: fleet}
+  ports: [{name: https, port: 443, targetPort: 1337}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fleet}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: fleet}}
+  template:
+    metadata: {labels: {app: fleet}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/arch: amd64}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: fleet
+        image: fleetdm/fleet:v4.96.1@sha256:3769565f66511efee551c7f4122175fe04e5943546d658bb00e684d297de9314
+        command: ["sh", "-ec", "fleet prepare db --config /run/fleet/config.yml --no-prompt && exec fleet serve --config /run/fleet/config.yml"]
+        envFrom: [{configMapRef: {name: fleet-options}}]
+        ports: [{containerPort: 1337}]
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        resources:
+          requests: {cpu: 250m, memory: 512Mi}
+          limits: {cpu: "2", memory: 2Gi}
+        startupProbe:
+          httpGet: {scheme: HTTPS, path: /healthz, port: 1337}
+          failureThreshold: 40
+          periodSeconds: 10
+        readinessProbe:
+          httpGet: {scheme: HTTPS, path: /healthz, port: 1337}
+        volumeMounts:
+        - {name: runtime, mountPath: /run/fleet, readOnly: true}
+        - {name: scratch, mountPath: /tmp}
+        - {name: vulndb, mountPath: /vulndb}
+      volumes:
+      - name: runtime
+        secret: {secretName: endpoint-fleet-runtime, defaultMode: 0440}
+      - {name: scratch, emptyDir: {sizeLimit: 128Mi}}
+      - {name: vulndb, emptyDir: {sizeLimit: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: collector}
+spec:
+  selector: {app: collector}
+  ports: [{name: https, port: 443, targetPort: 8080}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: reports}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 40Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: collector}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: collector}}
+  template:
+    metadata: {labels: {app: collector}}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/arch: amd64}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: collector
+        image: ENDPOINT_COLLECTOR_IMAGE
+        imagePullPolicy: IfNotPresent
+        ports: [{containerPort: 8080}]
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        resources:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {cpu: "1", memory: 256Mi}
+        readinessProbe:
+          httpGet: {scheme: HTTPS, path: /healthz, port: 8080}
+        volumeMounts:
+        - {name: tls, mountPath: /run/collector-tls, readOnly: true}
+        - {name: verifiers, mountPath: /run/endpoint-devices, readOnly: true}
+        - {name: reports, mountPath: /var/lib/endpoint-collector}
+      volumes:
+      - name: tls
+        secret: {secretName: endpoint-collector-tls, defaultMode: 0440}
+      - name: verifiers
+        secret: {secretName: endpoint-device-verifiers, defaultMode: 0440}
+      - name: reports
+        persistentVolumeClaim: {claimName: reports}

@@ -1,0 +1,81 @@
+name: endpoint-security-production
+x-private: &private
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "5"}
+services:
+  fleet:
+    <<: *private
+    image: fleetdm/fleet:v4.96.1@sha256:3769565f66511efee551c7f4122175fe04e5943546d658bb00e684d297de9314
+    platform: linux/amd64
+    user: "100:101"
+    env_file: [fleet.env]
+    command: ["sh", "-ec", "fleet prepare db --config /run/fleet/config.yml --no-prompt && exec fleet serve --config /run/fleet/config.yml"]
+    networks: [management]
+    ports: ["127.0.0.1:1337:1337"]
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,uid=100,gid=101
+      - /vulndb:rw,noexec,nosuid,nodev,size=1g,uid=100,gid=101
+    volumes:
+      - type: bind
+        source: ${ENDPOINT_RUNTIME_DIR:-/run/endpoint-security}/fleet
+        target: /run/fleet
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "env", "SSL_CERT_FILE=/run/fleet/ca.crt", "wget", "-q", "-T", "3", "-O", "/dev/null", "https://127.0.0.1:1337/healthz"]
+      start_period: 120s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+  collector:
+    <<: *private
+    image: ${ENDPOINT_COLLECTOR_IMAGE:?supply verified collector image digest}
+    platform: linux/amd64
+    user: "65532:65532"
+    networks: [ingest]
+    ports: ["127.0.0.1:8443:8080"]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1
+    volumes:
+      - type: bind
+        source: ${ENDPOINT_RUNTIME_DIR:-/run/endpoint-security}/verifiers
+        target: /run/endpoint-devices
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${ENDPOINT_RUNTIME_DIR:-/run/endpoint-security}/collector-tls
+        target: /run/collector-tls
+        read_only: true
+        bind: {create_host_path: false}
+      - reports:/var/lib/endpoint-collector
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -I
+        - -c
+        - |
+          import http.client, ssl, sys
+          ctx = ssl.create_default_context(cafile="/run/collector-tls/tls.crt")
+          ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+          client = http.client.HTTPSConnection("127.0.0.1", 8080, context=ctx, timeout=3)
+          client.request("GET", "/healthz")
+          sys.exit(client.getresponse().status != 200)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+networks:
+  management:
+  ingest:
+volumes:
+  reports:

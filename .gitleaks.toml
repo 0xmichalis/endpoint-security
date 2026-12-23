@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "endpoint-device-token"
+description = "Endpoint collector device credential"
+regex = '''\bep1\.[0-9a-f]{32}\.[0-9a-f]{64}\b'''
+keywords = ["ep1."]

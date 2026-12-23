@@ -1,21 +1,23 @@
-# Fleet + Bumblebee endpoint security PoC
+# Fleet + Bumblebee endpoint security
 
-Deploy Fleet and the findings collector together for a pilot. Keep them as separate services with independent credentials, updates and failure handling. A collector outage should not interrupt Fleet check-ins.
+Use one deployment to manage Fleet and the findings collector. Keep them as separate services with independent credentials, updates and failure handling. Fleet continues to enroll hosts when ingestion is down.
+
+**For production**, use the [Compose and Kubernetes runbook](docs/production.md) and review the [SEAL controls and outstanding evidence](docs/seal.md). Promotion is blocked while the pinned Fleet image has high-severity findings. The root Compose file and `k8s/` are local pilot configurations with HTTP backends and temporary logs.
 
 | Component | Runs as | Job |
 | --- | --- | --- |
 | Fleet | Server with MySQL and Redis | Manage enrolled hosts, osquery configuration and telemetry |
 | fleetd | Privileged agent on each host | Check in with Fleet and run the configured queries |
 | Bumblebee | Scheduled job as the developer | Match local package, extension and tool metadata against a reviewed catalog |
-| Collector | Unprivileged HTTP service | Authenticate a minimized report and append it to stdout |
+| Collector | Unprivileged service | Authenticate device reports, journal production receipts and export events |
 
 Bumblebee runs on the endpoint. Putting the scanner in the server container would scan the server's files. [Fleet scripts run as root by default](https://fleetdm.com/guides/scripts). Keep the [per-user scan](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/deployment-macos.md) under the developer's account so it uses the intended home directory. Fleet and scanner identities are independent.
 
-Run the commands below from the repository root. Choose **one** server setup. Each fresh deployment needs its own private `.env` and device directory. Keep both for subsequent starts and never send them to developers.
+Run the pilot commands below from the repository root. Choose **one** server setup. Each fresh pilot needs its own private `.env` and device directory. Keep both for subsequent starts and never send them to developers.
 
 ## Issue a pilot credential
 
-On the server, use Python 3 on Linux or macOS. Run this once per device. Issue the first credential before starting the collector.
+On the server, use Python 3.10 or newer on Linux or macOS. Run this once per device. Issue the first credential before starting the collector.
 
 ```sh
 python3 config/device.py issue
@@ -163,9 +165,13 @@ Ship Fleet's rotating `/logs/status.log` and `/logs/result.log` and the collecto
 
 1. Generate the platform-specific fleetd package in Fleet under **Hosts → Add hosts**. Deliver it over an authenticated channel and verify its provenance. Install it with the native installer or [the confirmation wrapper](client/enroll-fleet.sh). Only the Fleet package requires elevation. Verify check-in in Fleet.
 2. Merge [agent options](config/agent-options.yml) into the existing configuration. Enable the appropriate [event publishers](https://fleetdm.com/guides/osquery-evented-tables-overview) and schedule queries for each platform. On Linux, pilot `process_events` and `socket_events` with a compatible publisher. On macOS, check EndpointSecurity permissions and Full Disk Access. Verify that a known process and network event actually appear.
-3. Install a supported Go toolchain (1.25 or newer) and Python 3. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin and this device's private token file through an authenticated channel.
+3. Install a supported Go toolchain with access to [Go 1.27.5](https://go.dev/doc/toolchain) and Python 3.10 or newer. Use a systemd user manager on Linux or a logged-in macOS user. Obtain the collector HTTPS origin and this device's private token file through an authenticated channel.
 
-Store the private, single-line token file outside the checkout at `../endpoint-private/token`. Use a specific development directory such as `$HOME/code`. Read the collector origin without a trailing slash, path or credentials.
+Store the private, single-line token file outside the checkout at `../endpoint-private/token`. It must be a regular file owned by the developer. Use a specific development directory such as `$HOME/code`. Read the collector origin without a trailing slash, path or credentials.
+
+```sh
+chmod 600 ../endpoint-private/token
+```
 
 ```sh
 read -r collector_origin
@@ -209,7 +215,7 @@ The [offline snapshot](config/catalog.json) contains exact versions for npm, PyP
 
 Treat matches as leads for investigation. A version match alone cannot distinguish a reissued artifact from the original release. This snapshot covers selected campaigns. It is neither a live feed nor a general vulnerability database.
 
-Review upstream changes when a supply-chain alert arrives and before each release. Update the revision in [the importer](config/build_catalog.py), regenerate with Go and Python, and inspect the changed package names, versions and sources.
+Review upstream changes when a supply-chain alert arrives and before each release. Verify the Go module against the reviewed commit, update the revision and module checksum in [the importer](config/build_catalog.py), regenerate with Go and Python, and inspect the changed package names, versions and sources.
 
 ```sh
 python3 config/build_catalog.py
@@ -224,7 +230,7 @@ CI rebuilds the snapshot and tests listed and unlisted versions using inert meta
 ## Reading reports
 
 - A report combines two [complete snapshots](https://github.com/perplexityai/bumblebee/blob/v0.2.1/docs/state-model.md). Missing or replaced project directories, scanner warnings or errors, mismatched summaries and interrupted uploads cannot establish a clean result. Alert on stale reports. Even a complete scan covers only supported metadata and the operator's catalog.
-- Use one nonempty JSON catalog up to 4 MiB. Each profile gets ten minutes and 4 MiB of output. A report contains at most 512 findings and 256 KiB. Only an opaque device ID and six finding fields are sent. Unspecified severity becomes `unknown`. Wildcard matches use `*` for the version to keep raw local paths and private URLs out of reports.
+- Use one nonempty JSON catalog up to 4 MiB. Each profile gets ten minutes and 4 MiB of output. A report contains at most 512 findings and 256 KiB. It includes an opaque device ID, a Unix timestamp, the catalog SHA-256 digest and six fields per finding. Keep clocks within five minutes of the collector. Unspecified severity becomes `unknown`. Wildcard matches use `*` for the version to keep raw local paths and private URLs out of reports.
 - The pilot collector appends events to stdout. It has no durable state or deduplication. Protect the verifier directory against writes. Neither tool proves absence of malware or provides EDR containment.
 
 ## Tests
@@ -234,7 +240,11 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
 ```sh
-GOBIN="$HOME/go/bin" go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
+bash client/build-scanner.sh "$HOME/go/bin"
+```
+
+```sh
+PATH="$HOME/go/bin:$PATH" python3 tests/check_catalog.py
 ```
 
 ```sh

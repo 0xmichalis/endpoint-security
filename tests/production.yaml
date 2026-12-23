@@ -1,0 +1,30 @@
+# Isolated substitutes for the managed services. Never deploy this overlay.
+services:
+  collector:
+    image: ${TEST_COLLECTOR_IMAGE:?}
+    ports: !override ["127.0.0.1::8080"]
+  fleet:
+    ports: !override ["127.0.0.1::1337"]
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_started}
+  mysql:
+    image: ${TEST_MYSQL_IMAGE:?}
+    networks: [management]
+    command: ["--ssl-ca=/tls/tls.crt", "--ssl-cert=/tls/tls.crt", "--ssl-key=/tls/tls.key", "--require-secure-transport=ON"]
+    volumes: ["${ENDPOINT_RUNTIME_DIR:?}/mysql:/tls:ro"]
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /tls/root
+      MYSQL_PASSWORD_FILE: /tls/password
+      MYSQL_USER: fleet
+      MYSQL_DATABASE: fleet
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  redis:
+    image: ${TEST_REDIS_IMAGE:?}
+    networks: [management]
+    volumes: ["${ENDPOINT_RUNTIME_DIR:?}/redis:/tls:ro"]
+    command: ["redis-server", "/tls/redis.conf"]
