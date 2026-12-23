@@ -1,7 +1,9 @@
-FROM python:3.13.18-slim
+FROM cgr.dev/chainguard/python@sha256:e4f5806c31dcca9ad007ed4a938c2631db164e0e8947a20e086607ca772c668f
+USER 0:0
+RUN ["/usr/bin/python", "-I", "-c", "import os; path='/var/lib/endpoint-collector'; os.mkdir(path, 0o700); os.chown(path, 65532, 65532)"]
+WORKDIR /app/collector
+COPY --chmod=0444 server.py journal.py ./
 WORKDIR /app
-COPY --chmod=0444 server.py .
 USER 65532:65532
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 EXPOSE 8080
-CMD ["python", "server.py"]
+ENTRYPOINT ["/usr/bin/python", "-E", "-s", "-B", "-m", "collector.server"]

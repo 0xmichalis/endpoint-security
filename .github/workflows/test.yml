@@ -1,20 +1,35 @@
-name: PoC tests
-on: [push, pull_request]
+name: Endpoint security
+on:
+  pull_request:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
   compose-e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Verify checked-out commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - run: shellcheck client/*.sh config/init-env.sh tests/e2e.sh
+      - name: Install checksum-verified security tools
+        run: |
+          bash tests/security-tools.sh "$RUNNER_TEMP/endpoint-tools"
+          echo "$RUNNER_TEMP/endpoint-tools" >> "$GITHUB_PATH"
+
+      - name: Check credentials and code
+        run: |
+          gitleaks git --log-opts=--all --redact=100 --no-banner
+          gitleaks dir --redact=100 --no-banner .
+          ruff check --isolated --select S --target-version py310 --no-cache client collector config
+          shellcheck .githooks/pre-commit client/*.sh config/*.sh deploy/*.sh tests/*.sh
+          trivy config --skip-version-check --skip-check-update --severity HIGH,CRITICAL --exit-code 1 k8s
 
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
 
@@ -23,7 +38,16 @@ jobs:
           go-version: '1.27.5'
           cache: false
 
-      - run: go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
+      - run: bash client/build-scanner.sh "$(go env GOPATH)/bin"
+
+      - name: Verify the offline exposure catalog against its pinned source
+        run: |
+          python3 config/build_catalog.py
+          git diff --exit-code --stat -- config/catalog.json
+          python3 tests/check_catalog.py
+
+      - name: Check production manifests, images and collector recovery
+        run: bash tests/production.sh
 
       - name: Test the non-root collector from a private checkout
         run: |

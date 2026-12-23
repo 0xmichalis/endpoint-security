@@ -3,7 +3,12 @@
 set -euo pipefail
 umask 077
 [[ $(id -u) != 0 ]] || { echo "Run without sudo"; exit 1; }
-[[ $# = 4 ]] || { echo "Usage: $0 HTTPS_COLLECTOR PROJECT_ROOT CATALOG_JSON TOKEN_FILE"; exit 1; }
+mode=pilot
+if [[ ${1:-} == --managed ]]; then
+    mode=managed
+    shift
+fi
+[[ $# = 4 ]] || { echo "Usage: $0 [--managed] HTTPS_COLLECTOR PROJECT_ROOT CATALOG_JSON TOKEN_FILE"; exit 1; }
 platform=$(uname -s)
 case "$platform" in
   Linux) command -v systemctl >/dev/null;;
@@ -19,25 +24,32 @@ command -v go >/dev/null
 python="$(command -v python3)"
 stage=$(mktemp -d "$base/.install.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-GOBIN="$stage/bin" go install github.com/perplexityai/bumblebee/cmd/bumblebee@v0.2.1
-"$stage/bin/bumblebee" selftest
+bash "$here/build-scanner.sh" "$stage/bin"
 cp "$here/scan.py" "$stage/scan.py"
-"$python" -I - "$base" "$stage" "$@" <<'PY'
+"$python" -I - "$base" "$stage" "$mode" "$here" "$@" <<'PY'
 import fcntl, json, subprocess, sys, uuid
 from pathlib import Path
 
 base, stage = map(Path, sys.argv[1:3])
-endpoint, project, catalog, token = sys.argv[3:]
+mode, here, endpoint, project, catalog, token = sys.argv[3:]
 sys.path.insert(0, str(stage))
 import scan
 
 root = Path(project).resolve(strict=True)
 (stage / "catalog.json").write_bytes(scan.read_file(catalog, scan.MAX_OUTPUT))
-(stage / "token").write_bytes(scan.read_file(token, scan.MAX_TOKEN_FILE))
+device, credential = scan.read_token(token)
+managed = mode == "managed"
+if managed:
+    # Keep a stable reference to the secret manager's private runtime file.
+    token = Path(token).resolve(strict=True)
+    if any(token.is_relative_to(path) for path in (root, base.resolve(), Path(here).resolve().parent)):
+        raise SystemExit("Managed token must live outside the project, checkout and installation")
+else:
+    (stage / "token").write_text(credential + "\n", encoding="ascii")
 
 def configure(directory):
     settings = {"endpoint": endpoint, "root": str(root), "device_id": device,
-                "catalog": str(directory / "catalog.json"), "token_file": str(directory / "token"),
+                "catalog": str(directory / "catalog.json"), "token_file": str(token if managed else directory / "token"),
                 "scanner": str(directory / "bin/bumblebee")}
     (stage / "config.json").write_text(json.dumps(settings))
 
@@ -48,15 +60,23 @@ with (base / "scan.lock").open("a") as lock:
     except BlockingIOError:
         raise SystemExit("Scan already running") from None
     config = base / "config.json"
-    device = json.loads(scan.read_file(config, scan.MAX_BYTES))["device_id"] if config.exists() else uuid.uuid4().hex
+    if config.exists():
+        existing = json.loads(scan.read_file(config, scan.MAX_BYTES))["device_id"]
+        if uuid.UUID(existing).hex != device:
+            raise SystemExit("Token belongs to another device")
     configure(stage)
     result = subprocess.run([sys.executable, "-I", stage / "scan.py", "--config", stage / "config.json"],
                             timeout=1320)
     if result.returncode:
         raise SystemExit(result.returncode)
     configure(base)
-    for name in ("bin/bumblebee", "scan.py", "catalog.json", "token", "config.json"):
+    for name in ("bin/bumblebee", "scan.py", "catalog.json"):
         (stage / name).replace(base / name)
+    if not managed:
+        (stage / "token").replace(base / "token")
+    (stage / "config.json").replace(config)
+    if managed:
+        (base / "token").unlink(missing_ok=True)
 PY
 case "$platform" in
   Linux)

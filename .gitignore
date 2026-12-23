@@ -1,7 +1,10 @@
 .env
 .env.tmp.*
+.endpoint-devices/
+*.token
 __pycache__/
 *.pyc
 *.crt
 *.key
 *.pem
+/release/

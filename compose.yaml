@@ -1,6 +1,6 @@
 services:
   mysql:
-    image: mysql:8.4.13.1
+    image: mysql:8.4.13.1@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?generate .env}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?generate .env}
@@ -13,7 +13,7 @@ services:
       timeout: 5s
       retries: 30
   redis:
-    image: redis:7.4.12
+    image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
     command: ["redis-server", "--appendonly", "yes"]
     volumes: [redis:/data]
     healthcheck:
@@ -22,11 +22,11 @@ services:
       timeout: 3s
       retries: 30
   fleet-init:
-    image: alpine:3.22.8
+    image: alpine:3.22.8@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
     command: ["sh", "-c", "chown -R 100:101 /data /logs /vulndb"]
     volumes: [fleet-data:/data, fleet-logs:/logs, vuln:/vulndb]
   fleet:
-    image: fleetdm/fleet:v4.96.1
+    image: fleetdm/fleet:v4.96.1@sha256:3769565f66511efee551c7f4122175fe04e5943546d658bb00e684d297de9314
     platform: linux/amd64
     depends_on:
       mysql: {condition: service_healthy}
@@ -56,10 +56,15 @@ services:
       retries: 40
   collector:
     build: collector
+    command: ["--pilot"]
     networks: [ingest]
     stop_grace_period: 15s
-    environment:
-      INGEST_TOKEN: ${INGEST_TOKEN:?generate .env}
+    volumes:
+      - type: bind
+        source: ./.endpoint-devices/verifiers
+        target: /run/endpoint-devices
+        read_only: true
+        bind: {create_host_path: false}
     ports: ["127.0.0.1:8080:8080"]
     read_only: true
     cap_drop: [ALL]

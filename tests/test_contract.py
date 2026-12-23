@@ -1,6 +1,9 @@
 import fcntl
+import hashlib
 import json
+import os
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -11,6 +14,7 @@ from collector import server as collector
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = "1" * 32
+METADATA = {"device_id": DEVICE, "sent_at": int(time.time()), "catalog_sha256": "e" * 64}
 FINDING = {
     "record_type": "finding", "finding_type": "package_exposure", "profile": "project",
     "run_id": "fixture", "ecosystem": "npm", "package_name": "fixture", "version": "0.0.1",
@@ -31,7 +35,7 @@ def records(*items):
 class ScanRecords(unittest.TestCase):
     def test_only_match_metadata(self):
         findings = scan.parse_findings(records(FINDING, summary(1)), "project", set())
-        report = collector.validate({"device_id": DEVICE, "findings": findings})
+        report = collector.validate({**METADATA, "findings": findings})
         self.assertEqual(report["findings"], [{
             "ecosystem": "npm", "package_name": "fixture", "version": "0.0.1",
             "catalog_id": "fixture-id", "severity": "high", "confidence": "high",
@@ -44,7 +48,7 @@ class ScanRecords(unittest.TestCase):
             findings = scan.parse_findings(records(item, summary(1)), "project", {"fixture-id"})
             self.assertEqual(findings[0]["version"], "*")
             self.assertEqual(findings[0]["severity"], "unknown")
-            collector.validate({"device_id": DEVICE, "findings": findings})
+            collector.validate({**METADATA, "findings": findings})
 
     def test_exact_and_wildcard_matches_can_share_an_advisory(self):
         exact = {**FINDING, "evidence": "exact name+version match (version=0.0.1)"}
@@ -100,7 +104,9 @@ class ScanDelivery(unittest.TestCase):
         self.assertEqual([call.args[1] for call in profile.call_args_list], ["baseline", "project"])
         self.send.assert_called_once()
         report = collector.validate(json.loads(self.send.call_args.args[2]))
-        self.assertEqual(report, {"device_id": DEVICE, "findings": []})
+        digest = hashlib.sha256(Path(self.config["catalog"]).read_bytes()).hexdigest()
+        self.assertLessEqual(abs(report.pop("sent_at") - time.time()), 5)
+        self.assertEqual(report, {"device_id": DEVICE, "catalog_sha256": digest, "findings": []})
 
     def test_scanner_diagnostics_and_catalog_snapshot(self):
         catalog = self.base / "catalog.json"
@@ -124,23 +130,55 @@ class ScanDelivery(unittest.TestCase):
 
     def test_config_credential_bounds_and_lock(self):
         token = self.base / "token"
+        token.touch(mode=0o600)
         path = self.base / "config.json"
-        path.write_text(json.dumps({"endpoint": "https://localhost:443", "token_file": str(token)}))
+        path.write_text(json.dumps({"endpoint": "https://localhost:443", "token_file": str(token),
+                                    "device_id": DEVICE}))
+        valid = f"ep1.{DEVICE}.".encode() + b"c" * 64
         with patch("sys.argv", ["scan.py", "--config", str(path)]), patch.object(scan, "run_scans") as run:
-            for value in (b"x" * 31, b"x" * 257, b"x" * 259, b"x" * 32 + b"\nextra"):
+            for value in (b"f" * 64, valid[:-1], valid + b"a", valid + b"\n\n", valid + b"\r\nx",
+                          valid.replace(b"1" * 32, b"0" * 32), valid.replace(b"c", b"z")):
                 token.write_bytes(value)
                 with self.assertRaises((ValueError, SystemExit)):
                     scan.main()
             run.assert_not_called()
-            for size in (32, 256):
-                token.write_bytes(b"x" * size + b"\r\n")
+            for ending in (b"", b"\n", b"\r\n"):
+                token.write_bytes(valid + ending)
                 scan.main()
-                self.assertEqual(len(run.call_args.args[1]), size)
+                self.assertTrue(run.call_args.args[1].encode() == valid)
             with (self.base / "scan.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 with self.assertRaises(BlockingIOError):
                     scan.main()
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 3)
+
+    def test_baseline_warning_withholds_report_and_keeps_paths_private(self):
+        def partial(cmd, stdout, stderr, **kwargs):
+            self.assertNotIn("--root", cmd)
+            stdout.write(records(summary(profile="baseline")))
+            stderr.write(records({"level": "warn", "path": "sentinel"}))
+
+        with patch.object(scan.subprocess, "run", partial), self.assertRaises(SystemExit) as error:
+            scan.run_scans(self.config, "fixture-token")
+        self.assertIn("baseline", str(error.exception))
+        self.assertNotIn("sentinel", str(error.exception))
+        self.send.assert_not_called()
+
+    def test_require_a_private_regular_credential(self):
+        token = self.base / "token"
+        token.write_text(f"ep1.{DEVICE}." + "a" * 64)
+        token.chmod(0o640)
+        with self.assertRaises(SystemExit):
+            scan.read_token(token)
+        token.chmod(0o600)
+        link = self.base / "link"
+        link.symlink_to(token)
+        with self.assertRaises(SystemExit):
+            scan.read_token(link)
+        token.unlink()
+        os.mkfifo(token)
+        with self.assertRaises(SystemExit):
+            scan.read_token(token)
 
     def test_no_partial_profile_sets(self):
         for profiles in ([], ["project"], ["baseline", "baseline"], ["deep"]):
@@ -189,7 +227,7 @@ class ScanDelivery(unittest.TestCase):
 
     def test_reject_extra_fields(self):
         with self.assertRaises(ValueError):
-            collector.validate({"device_id": DEVICE, "findings": [], "secret": "no"})
+            collector.validate({**METADATA, "findings": [], "secret": "no"})
 
 
 class Transport(unittest.TestCase):
