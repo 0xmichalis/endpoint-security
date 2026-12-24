@@ -420,7 +420,10 @@ def agent_stats(product):
     stats = dict(line.split() for line in (cg/"memory.stat").read_text().splitlines())
     return {"agent_memory_bytes":mem,"agent_cpu_usec":cpu,
             "agent_anon_bytes":int(stats["anon"]), "agent_file_bytes":int(stats["file"]),
-            "agent_kernel_bytes":int(stats.get("kernel", "0"))}
+            "agent_kernel_bytes":int(stats.get("kernel", "0")),
+            "agent_inactive_file_bytes":int(stats["inactive_file"]),
+            "agent_slab_reclaimable_bytes":int(stats["slab_reclaimable"]),
+            "agent_slab_unreclaimable_bytes":int(stats["slab_unreclaimable"])}
 
 
 def server_stats(ids):
@@ -430,7 +433,36 @@ def server_stats(ids):
              "block":r["BlockIO"],"pids":r["PIDs"]} for r in rows]
 
 
-def benchmark(product, stack, startup, enrollment, result_file, shape, baseline):
+def indexed_path_count(stack, expected):
+    # This additional read-only receipt is separate from the manager alert-file
+    # latency metric. It stores only an exact count of benchmark fixture paths.
+    query = {"size":0,"query":{"bool":{"filter":[
+        {"term":{"agent.name":"endpoint-bench"}},
+        {"prefix":{"syscheck.path":str(FIXTURES)+"/"}}]}},
+        "aggs":{"paths":{"terms":{"field":"syscheck.path","size":1000}}}}
+    last = None
+    for _ in range(6):
+        try:
+            raw = stack.dc("exec","-T","wazuh.indexer","curl","-fsS","--cacert",
+                           "/usr/share/wazuh-indexer/config/certs/root-ca.pem",
+                           "-u","admin:SecretPassword","-H","Content-Type: application/json",
+                           "https://wazuh.indexer:9200/wazuh-alerts-4.x-*/_search",
+                           "-d",json.dumps(query),capture=True,timeout=15)
+            response = json.loads(raw)
+            buckets = response["aggregations"]["paths"]
+            if response.get("timed_out") or buckets.get("sum_other_doc_count",0):
+                return {"expected":len(expected),"observed":None,"status":"incomplete_query"}
+            last = len(expected & {b["key"] for b in buckets["buckets"]})
+            if last == len(expected):
+                break
+        except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(5)
+    return {"expected":len(expected),"observed":last,
+            "status":"complete" if last == len(expected) else "partial" if last is not None else "unverified"}
+
+
+def benchmark(product, stack, startup, enrollment, result_file, shape, baseline, settle_seconds=IDLE_SECONDS):
     # All times from one monotonic clock. Logs are polled; latency includes up to one poll interval.
     created={}
     detected={}
@@ -489,7 +521,7 @@ def benchmark(product, stack, startup, enrollment, result_file, shape, baseline)
             return any("warmup-" in p for p in detected)
         eventually("native file event received by server",prime,180)
         stage[0]="idle"
-        time.sleep(IDLE_SECONDS)
+        time.sleep(settle_seconds)
         for tag,count,gap in CASES:
             stage[0]=tag
             for i in range(count):
@@ -507,6 +539,7 @@ def benchmark(product, stack, startup, enrollment, result_file, shape, baseline)
                  "runner":shape,"server_profile":stack.profile,"baseline_write_ms":baseline,"server_image_ids":images,
                  "startup_seconds":round(startup,3),"enrollment_seconds":round(enrollment,3),
                  "poll_interval_seconds":POLL_SECONDS,"sampler_interval_seconds":SAMPLE_SECONDS,
+                 "settle_seconds":settle_seconds,
                  "errors":len(errors),"cases":{},"sample_count":len(samples)}
         for tag,count,_ in CASES:
             keys=[p for p in created if Path(p).name.startswith(tag+"-") and
@@ -531,8 +564,14 @@ def benchmark(product, stack, startup, enrollment, result_file, shape, baseline)
                     "agent_file_mib_median":round(statistics.median(s["agent_file_bytes"] for s in subset)/2**20,2),
                     "agent_kernel_mib_median":round(statistics.median(s["agent_kernel_bytes"] for s in subset)/2**20,2),
                     "agent_mem_mib_max":round(max(s["agent_memory_bytes"] for s in subset)/2**20,2),
+                    "agent_inactive_file_mib_median":round(statistics.median(s["agent_inactive_file_bytes"] for s in subset)/2**20,2),
+                    "agent_slab_reclaimable_mib_median":round(statistics.median(s["agent_slab_reclaimable_bytes"] for s in subset)/2**20,2),
+                    "agent_slab_unreclaimable_mib_median":round(statistics.median(s["agent_slab_unreclaimable_bytes"] for s in subset)/2**20,2),
                     "agent_cpu_pct_one_core":round((b["agent_cpu_usec"]-a["agent_cpu_usec"])/1e4/seconds,3) if seconds>0 else None,
                     "server_stats_last":b["server"]}
+        if product == "wazuh" and stack.profile == "full":
+            final_paths = {p for p in created if Path(p).name.endswith(".txt")}
+            summary["indexer_readback"] = indexed_path_count(stack, final_paths)
         result_file.write_text(json.dumps({"summary":summary,"samples":samples},indent=2))
         print("BENCH_RESULT="+json.dumps(summary),flush=True)
     assert summary["sample_count"]>5 and all(c["generated"]==c["expected"] for c in summary["cases"].values())
@@ -544,6 +583,7 @@ def main():
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--wazuh-manager-only", action="store_true",
                         help="Native FIM smoke on a limited runner, without full Wazuh central stack")
+    parser.add_argument("--settle-seconds", type=int, choices=(120,600), default=120)
     args=parser.parse_args()
     if args.wazuh_manager_only and args.product != "wazuh":
         parser.error("--wazuh-manager-only is only for Wazuh")
@@ -568,7 +608,7 @@ def main():
         try:
             stack,startup,enrollment=(fleet_stack(Path(directory)) if args.product=="fleet"
                                       else wazuh_stack(Path(directory),args.wazuh_manager_only))
-            benchmark(args.product,stack,startup,enrollment,args.out.resolve(),shape,baseline)
+            benchmark(args.product,stack,startup,enrollment,args.out.resolve(),shape,baseline,args.settle_seconds)
         finally:
             if stack:
                 stack.clean()
