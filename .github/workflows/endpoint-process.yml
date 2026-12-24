@@ -1,0 +1,40 @@
+name: Native process event benchmark
+on:
+  push:
+    branches: [benchmark/fleet-wazuh]
+    paths:
+      - '.github/workflows/endpoint-process.yml'
+      - 'benchmarks/process_bench.py'
+      - 'benchmarks/test_process_bench.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    name: ${{ matrix.product }} process trial ${{ matrix.trial }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [fleet, wazuh]
+        trial: [1, 2]
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run benchmark unit tests
+        run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+      - name: Measure native Linux audit process events
+        env:
+          PRODUCT: ${{ matrix.product }}
+        run: python3 benchmarks/process_bench.py "$PRODUCT" --out "$RUNNER_TEMP/process.json"
+      - name: Archive numeric metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-${{ matrix.product }}-${{ matrix.trial }}
+          path: ${{ runner.temp }}/process.json
+          if-no-files-found: warn
+          retention-days: 7
