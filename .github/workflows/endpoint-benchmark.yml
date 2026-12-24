@@ -2,6 +2,7 @@ name: Fleet versus Wazuh benchmark
 on:
   push:
     branches: [benchmark/fleet-wazuh]
+    paths-ignore: ['.github/workflows/endpoint-process.yml', 'benchmarks/process_bench.py', 'benchmarks/test_process_bench.py']
   workflow_dispatch:
     inputs:
       manager_only:
