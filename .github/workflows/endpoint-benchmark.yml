@@ -1,0 +1,48 @@
+name: Fleet versus Wazuh benchmark
+on:
+  push:
+    branches: [benchmark/fleet-wazuh]
+  workflow_dispatch:
+    inputs:
+      full_wazuh:
+        description: Explicitly request full Wazuh stack (requires enough disk)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  bench:
+    name: ${{ matrix.product }} trial ${{ matrix.trial }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [fleet, wazuh]
+        trial: [1, 2]
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run benchmark unit tests
+        run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+      - name: Run native agent and isolated server benchmark
+        env:
+          PRODUCT: ${{ matrix.product }}
+          FULL_WAZUH: ${{ inputs.full_wazuh || false }}
+        run: |
+          args=()
+          if [[ "$PRODUCT" == wazuh && "$FULL_WAZUH" != true ]]; then
+            args+=(--wazuh-manager-only)
+          fi
+          python3 benchmarks/bench.py "$PRODUCT" "${args[@]}" --out "$RUNNER_TEMP/bench.json"
+
+      - name: Archive numeric metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.product }}-${{ matrix.trial }}
+          path: ${{ runner.temp }}/bench.json
+          if-no-files-found: warn
+          retention-days: 7
