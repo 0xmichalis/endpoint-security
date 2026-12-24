@@ -61,3 +61,17 @@ synthetic alert JSON. No response automation or network coverage is claimed.
 
 Sources: [osquery process auditing](https://osquery.readthedocs.io/en/stable/deployment/process-auditing/),
 [Wazuh 4.14.10 Audit rules](https://github.com/wazuh/wazuh/blob/v4.14.10/ruleset/rules/0365-auditd_rules.xml).
+
+
+## Settled full-stack FIM experiment
+
+The separate settled workflow repeats the same file workload, but waits ten
+minutes after a real warm-up event (rather than two) to distinguish early
+startup scan effects from a settled endpoint. Both products use full servers.
+The cgroup memory measurements now break down inactive file cache and
+reclaimable/unreclaimable slab in addition to anonymous, file and kernel
+charges. Those are accounted bytes, not a proof of reclaim under memory
+pressure. The Wazuh indexer receives a separate read-only fixture-path
+count after the workload; that is search visibility, distinct from the
+manager alert-file latency. Missing or incomplete index readback is not
+evidence of an endpoint capture miss.
