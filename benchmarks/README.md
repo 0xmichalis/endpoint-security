@@ -40,3 +40,24 @@ server stacks on the same capacity class, with separate matched disposable
 endpoints, rather than a real developer laptop. Running this script outside
 GitHub Actions remains intentionally prohibited; the dedicated-VM setup will
 need its own disposable-machine guard, network isolation and separate clocks.
+
+
+## Separate native process-event experiment
+
+The process workflow reuses pinned servers on fresh Ubuntu runners, but uses
+a different local capture profile. It executes 240 distinct copies of the
+benign `/usr/bin/true` binary in a dedicated directory (20 sparse, 100 burst,
+120 sustained); warm-up must prove a real central process record first.
+Fleet uses Linux Audit `process_events` and a five-second scheduled query
+selecting only fixture path, PID and event time. The native osquery Audit
+publisher monitors system execution and filters the report. Wazuh uses
+auditd with a scoped execute-watch key mapped to the default Audit command
+rules and a manager-only receiver, with FIM disabled. These capture scopes
+differ, so agent CPU comparisons include this configuration difference;
+auditd service charges are reported separately for Wazuh. No real endpoint
+commands, command-line arguments, environments or raw audit logs are
+published. Capture is proved at the actual central receiver, not by injecting
+synthetic alert JSON. No response automation or network coverage is claimed.
+
+Sources: [osquery process auditing](https://osquery.readthedocs.io/en/stable/deployment/process-auditing/),
+[Wazuh 4.14.10 Audit rules](https://github.com/wazuh/wazuh/blob/v4.14.10/ruleset/rules/0365-auditd_rules.xml).
