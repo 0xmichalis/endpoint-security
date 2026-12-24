@@ -392,7 +392,12 @@ def agent_stats(product):
     cg=Path("/sys/fs/cgroup/system.slice")/unit
     mem=int((cg/"memory.current").read_text())
     cpu=int(dict(line.split() for line in (cg/"cpu.stat").read_text().splitlines())["usage_usec"])
-    return {"agent_memory_bytes":mem,"agent_cpu_usec":cpu}
+    # Cgroup memory includes file cache; report anonymous and file-backed
+    # charges separately, without treating either as per-process RSS.
+    stats = dict(line.split() for line in (cg/"memory.stat").read_text().splitlines())
+    return {"agent_memory_bytes":mem,"agent_cpu_usec":cpu,
+            "agent_anon_bytes":int(stats["anon"]), "agent_file_bytes":int(stats["file"]),
+            "agent_kernel_bytes":int(stats.get("kernel", "0"))}
 
 
 def server_stats(ids):
@@ -470,7 +475,7 @@ def benchmark(product, stack, startup, enrollment, result_file, shape, baseline)
             stage[0]=tag+"-drain"
             time.sleep(DRAIN_SECONDS)
         stage[0]="idle-after"
-        time.sleep(30)
+        time.sleep(120)
     finally:
         finish.set()
         collector.join(20)
@@ -489,6 +494,7 @@ def benchmark(product, stack, startup, enrollment, result_file, shape, baseline)
                                     "missed":len(keys)-len(latencies),
                                     "write_p50_ms":percentile(durations,.5),
                                     "write_p95_ms":percentile(durations,.95),
+                                    "write_p99_ms":percentile(durations,.99),
                                     "p50_s":percentile(latencies,.5),"p95_s":percentile(latencies,.95),
                                     "p99_s":percentile(latencies,.99),"max_s":max(latencies,default=None)}
         for label in ("idle","sparse","burst","sustained","idle-after"):
@@ -498,6 +504,10 @@ def benchmark(product, stack, startup, enrollment, result_file, shape, baseline)
                 seconds=b["t"]-a["t"]
                 summary[label]={"samples":len(subset),
                     "agent_mem_mib_median":round(statistics.median(s["agent_memory_bytes"] for s in subset)/2**20,2),
+                    "agent_anon_mib_median":round(statistics.median(s["agent_anon_bytes"] for s in subset)/2**20,2),
+                    "agent_file_mib_median":round(statistics.median(s["agent_file_bytes"] for s in subset)/2**20,2),
+                    "agent_kernel_mib_median":round(statistics.median(s["agent_kernel_bytes"] for s in subset)/2**20,2),
+                    "agent_mem_mib_max":round(max(s["agent_memory_bytes"] for s in subset)/2**20,2),
                     "agent_cpu_pct_one_core":round((b["agent_cpu_usec"]-a["agent_cpu_usec"])/1e4/seconds,3) if seconds>0 else None,
                     "server_stats_last":b["server"]}
         result_file.write_text(json.dumps({"summary":summary,"samples":samples},indent=2))
@@ -526,6 +536,8 @@ def main():
         else "undersized_smoke_only")
     if shape["capacity_class"] == "undersized_smoke_only":
         print("::warning::Runner is undersized for Wazuh full stack; deployment/scale conclusions invalid.", flush=True)
+    if args.product == "wazuh" and not args.wazuh_manager_only and shape["capacity_class"] != "matched_smoke":
+        raise RuntimeError("Full Wazuh requires >= 4 logical CPUs, ~8 GiB RAM and >= 50 GiB free disk")
     baseline=baseline_write_cost()
     FIXTURES.mkdir(mode=0o755)
     with tempfile.TemporaryDirectory(prefix="endpoint-bench-", ignore_cleanup_errors=True) as directory:
