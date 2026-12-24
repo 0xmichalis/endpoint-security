@@ -20,6 +20,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path("/tmp/endpoint-bench-fixtures")
+PROCESS_FIXTURES = Path("/tmp/endpoint-bench-processes")
 FLEET_VERSION = "4.96.1"
 WAZUH_VERSION = "4.14.10"
 IDLE_SECONDS = 120
@@ -113,7 +114,7 @@ class Stack:
             print("Isolated stack cleanup failed", flush=True)
 
 
-def fleet_stack(work):
+def fleet_stack(work, process_mode=False):
     # Reuse the exact current PoC image pins, omit unrelated Bumblebee collector.
     env = os.environ.copy()
     for key in ("MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD", "FLEET_SERVER_PRIVATE_KEY"):
@@ -165,12 +166,26 @@ def fleet_stack(work):
     opts = request(base,"/api/v1/fleet/config",ctx,token=token)["agent_options"]
     conf = opts.setdefault("config", {})
     conf.setdefault("options", {}).update({"logger_tls_period": 5, "schedule_splay_percent": 0})
-    conf["file_paths"] = {"bench":[str(FIXTURES)+"/%"]}
-    opts.setdefault("command_line_flags", {}).update({"disable_events":False,"enable_file_events":True})
+    flags = opts.setdefault("command_line_flags", {})
+    if process_mode:
+        # Only on disposable runners. osquery Audit cannot share the kernel
+        # netlink socket with auditd. Do not mask journald or alter host policy.
+        if subprocess.run(["systemctl","is-active","--quiet","auditd"],check=False).returncode == 0:
+            run(["sudo","systemctl","stop","auditd"],timeout=30)
+        flags.update({"disable_events":False,"enable_file_events":False,
+                      "disable_audit":False,"audit_allow_config":True,
+                      "audit_persist":True,"audit_allow_process_events":True,
+                      "audit_allow_sockets":False})
+        query_name = "bench-exec"
+        query = f"SELECT path,pid,time FROM process_events WHERE path LIKE '{PROCESS_FIXTURES}/%';"
+    else:
+        conf["file_paths"] = {"bench":[str(FIXTURES)+"/%"]}
+        flags.update({"disable_events":False,"enable_file_events":True})
+        query_name = "bench-fim"
+        query = "SELECT target_path, action, sha256 FROM file_events WHERE category = 'bench';"
     request(base,"/api/v1/fleet/config",ctx,{"agent_options":opts},token,method="PATCH")
-    request(base,"/api/v1/fleet/queries",ctx,{"name":"bench-fim",
-            "query":"SELECT target_path, action, sha256 FROM file_events WHERE category = 'bench';",
-            "interval":5,"platform":"linux","logging":"differential_ignore_removals",
+    request(base,"/api/v1/fleet/queries",ctx,{"name":query_name,
+            "query":query,"interval":5,"platform":"linux","logging":"differential_ignore_removals",
             "automations_enabled":True,"discard_data":True},token)
     archive = work / "fleetctl.tar.gz"
     run(["curl","-fLsS","--retry","3","-o",str(archive),
@@ -215,7 +230,7 @@ def wazuh_manager_smoke_config(rendered, config, config_path):
     return config
 
 
-def wazuh_stack(work, manager_only=False):
+def wazuh_stack(work, manager_only=False, process_mode=False):
     # Official tagged upstream single-node stack. No public interfaces are exposed.
     repo = work / "wazuh-docker"
     run(["git","clone","--depth","1","--branch",f"v{WAZUH_VERSION}",
@@ -293,6 +308,10 @@ def wazuh_stack(work, manager_only=False):
     run(["sudo","cp",str(source),"/etc/apt/sources.list.d/endpointbench-wazuh.list"])
     run(["sudo","apt-get","update"],timeout=300)
     agent_start=time.monotonic()
+    if process_mode:
+        run(["sudo","apt-get","install","-y","auditd"],timeout=300)
+        run(["sudo","systemctl","start","auditd"],timeout=30)
+        run(["sudo","auditctl","-w",str(PROCESS_FIXTURES),"-p","x","-k","audit-wazuh-c"],timeout=20)
     run(["sudo","env","WAZUH_MANAGER=127.0.0.1","WAZUH_AGENT_NAME=endpoint-bench",
          "apt-get","install","-y",f"wazuh-agent={WAZUH_VERSION}-1"],timeout=300)
     run(["sudo","systemctl","stop","wazuh-agent"])
@@ -312,10 +331,14 @@ def wazuh_stack(work, manager_only=False):
     keyfile.chmod(0o600)
     run(["sudo","install","-m","0640","-o","root","-g","wazuh",str(keyfile),"/var/ossec/etc/client.keys"])
     config=run(["sudo","cat","/var/ossec/etc/ossec.conf"],capture=True,timeout=15)
-    config,count=re.subn(r"<syscheck>.*?</syscheck>",lambda _:
-        '<syscheck><disabled>no</disabled><frequency>43200</frequency><scan_on_start>yes</scan_on_start>'
-        f'<directories realtime="yes" check_all="yes">{FIXTURES}</directories></syscheck>',
+    syscheck = ('<syscheck><disabled>yes</disabled></syscheck>' if process_mode else
+                '<syscheck><disabled>no</disabled><frequency>43200</frequency><scan_on_start>yes</scan_on_start>'
+                f'<directories realtime="yes" check_all="yes">{FIXTURES}</directories></syscheck>')
+    config,count=re.subn(r"<syscheck>.*?</syscheck>",lambda _: syscheck,
         config, count=1,flags=re.S)
+    if process_mode and "/var/log/audit/audit.log" not in config:
+        config = config.replace("</ossec_config>",
+                 "<localfile><log_format>audit</log_format><location>/var/log/audit/audit.log</location></localfile></ossec_config>",1)
     assert count==1
     temp=work/"ossec.conf"
     temp.write_text(config)
