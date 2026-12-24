@@ -2,11 +2,11 @@
 
 This experiment compares the PoC's pinned Fleet 4.96.1 server with Wazuh 4.14.10 (released 4.x stack; not a claim about Wazuh 5.x). It uses disposable GitHub-hosted Ubuntu 24.04 runners, each running one native endpoint agent and its own loopback-only central service. It deliberately refuses to run on ordinary workstations. All input is synthetic and benign; no credentials, raw system logs, or personal paths are in the results. Native agent/server setup uses short-lived credentials restricted to the runner.
 
-- Server startup excluding image pulls: Fleet MySQL, Redis and Fleet; the Wazuh default CI smoke uses manager only (see below). The optional full Wazuh profile includes manager, indexer and dashboard. Not equal retention/architecture: Fleet writes to filesystem; Wazuh includes index/search/dashboard.
+- Server startup excluding image pulls: Fleet MySQL, Redis and Fleet; the Wazuh full profile (default for subsequent trials) includes manager, indexer and dashboard; explicit manager-only smoke is retained. Not equal retention/architecture: Fleet writes to filesystem; Wazuh includes index/search/dashboard.
 - Native agent enrollment time includes native installer, initialization and first online receipt, independent of server startup.
 - Real-time filesystem changes under a dedicated temporary directory, Fleet's osquery inotify publisher with five-second report/log intervals versus Wazuh real-time syscheck. No synthetic submissions to either API. Warm-up requires a server-received native file event.
 - 120 seconds idle, 20 spaced new files, 200-file burst, 240 sustained, 90 seconds drain per group. Detection recall counts unique generated paths with actual structured records; latency is upper-bound observed write-to-server-file time, including up to a poll interval. Burst and sustained events are harmless simple file writes, not live malware.
-- Agent cgroup memory and CPU, server per-container Docker stats at roughly 5-second intervals. CPU percentage of one vCPU; agent memory includes charged cache, not RSS. Server stats are point samples; runner characteristics recorded. No assumption independent cloud runners are identical; two replicates each. Warmup/no results must fail visibly rather than report success.
+- Agent cgroup memory and CPU, server per-container Docker stats at roughly 5-second intervals. CPU percentage of one vCPU; agent memory includes charged cache, not RSS. Later trials break out cgroup anonymous, file and kernel memory; they also use a longer 120s post-workload idle window. Server stats are point samples; runner characteristics recorded. No assumption independent cloud runners are identical; two replicates each. Warmup/no results must fail visibly rather than report success.
 - Does not measure macOS, endpoint impact during real builds, full EDR threat coverage, native response, kernel process/network capture, remote WAN latency, or large-fleet scaling. These require additional targeted trials and controls. Wazuh defaults and Fleet defaults differ; do not call a missing capability a failed detection if not configured.
 - CI publishes only numeric metrics and sanitized fixture results. The Wazuh 4.x upstream sample stack uses documented defaults confined to local disposable CI only; never use those credentials in production.
 
@@ -23,7 +23,7 @@ Sources: [osquery process auditing](https://osquery.readthedocs.io/en/stable/dep
 
 ## Low-disk CI smoke profile
 
-Standard CI defaults to `--wazuh-manager-only`. It keeps the pinned upstream
+Initial CI used `--wazuh-manager-only`. Subsequent runs default to full Wazuh only after checking actual runner capacity; a `manager_only` manual input retains the reduced profile. It keeps the pinned upstream
 Wazuh manager and native agent, real FIM and the actual manager alert file;
 the indexer and dashboard are absent, indexer and vulnerability detection
 are disabled, and only the secure agent communication port is exposed on
@@ -31,8 +31,8 @@ loopback. This is a reduced topology, not a full Wazuh deployment.
 Use it to check Linux native capture and compare observed FIM delivery;
 do not compare its server footprint to a full Fleet deployment as a
 whole-product sizing result. The JSON `server_profile` identifies the topology.
-An explicitly dispatched `full_wazuh` run selects the original full stack,
-but standard runners may lack disk. A successful smoke does not prove
+The full stack requires at least 50 GiB free disk and the documented CPU/RAM floor.
+Initial successful trials reported 84.8–88.0 GiB actual free disk despite the nominal standard runner specification; capacity must be checked each time. A successful smoke does not prove
 indexer/dashboard, vulnerability indexing, retention or scalable deployment.
 
 An adequately sized dedicated benchmark environment should run both full
