@@ -4,8 +4,8 @@ on:
     branches: [benchmark/fleet-wazuh]
   workflow_dispatch:
     inputs:
-      full_wazuh:
-        description: Explicitly request full Wazuh stack (requires enough disk)
+      manager_only:
+        description: Limit Wazuh to manager-only smoke (otherwise full stack)
         type: boolean
         default: false
 permissions:
@@ -30,10 +30,10 @@ jobs:
       - name: Run native agent and isolated server benchmark
         env:
           PRODUCT: ${{ matrix.product }}
-          FULL_WAZUH: ${{ inputs.full_wazuh || false }}
+          MANAGER_ONLY: ${{ inputs.manager_only || false }}
         run: |
           args=()
-          if [[ "$PRODUCT" == wazuh && "$FULL_WAZUH" != true ]]; then
+          if [[ "$PRODUCT" == wazuh && "$MANAGER_ONLY" == true ]]; then
             args+=(--wazuh-manager-only)
           fi
           python3 benchmarks/bench.py "$PRODUCT" "${args[@]}" --out "$RUNNER_TEMP/bench.json"
