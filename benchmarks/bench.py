@@ -68,8 +68,14 @@ def request(base, path, context, data=None, token=None, method=None):
             raw = result.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as error:
-        # Request/response may contain credentials, only log status and route.
-        raise RuntimeError(f"{method or 'GET/POST'} {path}: HTTP {error.code}") from None
+        # No raw response or credential-bearing values in public CI logs.
+        # Only known field names and fixed validation labels may be reported.
+        diagnostic = error.read(8192).decode("utf-8", errors="replace").lower()
+        labels = ("server_url", "password", "password_confirmation", "email",
+                  "agent_options", "command_line_flags", "automations_enabled",
+                  "invalid", "required", "too long", "too short", "not supported")
+        hints = [label for label in labels if label in diagnostic]
+        raise RuntimeError(f"{method or 'GET/POST'} {path}: HTTP {error.code}; hints={hints}") from None
 
 
 def mask(value):
@@ -146,13 +152,13 @@ def fleet_stack(work):
             return r.status == 200
     eventually("Fleet HTTPS health", ready, 300)
     server_seconds = time.monotonic() - start
-    password = secrets.token_hex(24) + "Aa!"
-    secret = secrets.token_hex(24)
+    password = secrets.token_hex(16) + "Aa!"
+    secret = secrets.token_hex(16)
     mask(password)
     mask(secret)
     login = {"email": "bench@example.invalid", "password": password}
-    request(base,"/api/v1/setup",ctx,{"admin":{**login,"name":"Bench","password_confirmation":password,
-                                             "admin":True},"org_info":{"org_name":"Bench"},"server_url":base})
+    request(base,"/api/v1/setup",ctx,{"admin":{**login,"name":"Benchmark admin","password_confirmation":password,
+                                             "admin":True},"org_info":{"org_name":"Bench"},"server_url":"https://fleet.example.invalid"})
     token = request(base,"/api/v1/fleet/login",ctx,login)["token"]
     mask(token)
     request(base,"/api/v1/fleet/spec/enroll_secret",ctx,{"spec":{"secrets":[{"secret":secret}]}},token)
